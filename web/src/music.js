@@ -218,7 +218,7 @@ export function record(bar) {
   return ctx.startRendering();
 }
 
-/** Start playing. Returns `stop(withDing)`, which fades out, and `setVolume(0..1)`. */
+/** Start playing. Returns `stop(withDing)`, which fades out. */
 export function playLounge(volume) {
   const ctx = new AudioContext({ latencyHint: "playback" });
   const loudness = (v) => v * v * 1.6; // even steps to the ear
@@ -254,7 +254,6 @@ export function playLounge(volume) {
   const timer = setInterval(ahead, 1000);
 
   return {
-    setVolume: (v) => master.gain.setTargetAtTime(loudness(v), ctx.currentTime, 0.05),
     stop: (withDing = false) => {
       clearInterval(timer);
       events.forEach((e) => window.removeEventListener(e, wake));

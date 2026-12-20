@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
-import { Palette } from "lucide-react";
+import { ChevronDown } from "lucide-react";
 import { THEMES, applyTheme, currentTheme } from "../themes";
 
 /** A small drawing of the app in the theme's own colours. */
@@ -54,7 +54,7 @@ export default function ThemePicker() {
 
   return (
     <div className="pop-wrap" ref={box}>
-      <button className="btn icon" aria-label="Theme" title="Theme" aria-expanded={open} onClick={() => setOpen(!open)}><Palette size={17} /></button>
+      <button className="btn" aria-expanded={open} onClick={() => setOpen(!open)}>Theme <ChevronDown size={16} /></button>
       {open && (
         <div className="pop" role="radiogroup" aria-label="Theme" onKeyDown={arrows}>
           {THEMES.map((t) => (

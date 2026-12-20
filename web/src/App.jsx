@@ -4,7 +4,6 @@ import { apiJson, leftOver, plural, samePath } from "./api";
 import { matchPreset } from "./settings";
 import { useMusic } from "./useMusic";
 import DeleteProject from "./components/DeleteProject";
-import MusicControl from "./components/MusicControl";
 import ThemePicker from "./components/ThemePicker";
 import Logo from "./components/Logo";
 import HomeView from "./components/HomeView";
@@ -335,7 +334,9 @@ export default function App() {
           </>
         )}
         <div className={`tools ${home ? "end" : ""}`}>
-          <MusicControl {...music} />
+          <label className="btn music" title="Plays while something runs">
+            Music <input type="checkbox" role="switch" className="switch" checked={music.on} onChange={music.toggle} />
+          </label>
           <ThemePicker />
         </div>
       </header>

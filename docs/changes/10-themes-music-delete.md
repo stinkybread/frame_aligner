@@ -4,14 +4,14 @@
 
 ## Themes
 
-The palette button at the top right has four: **Rose** (the one you know), **Sky** (light blue), **Dusk** (sunset over indigo) and **Pitch black**.
+**Theme** at the top right has four: **Rose** (the one you know), **Sky** (light blue), **Dusk** (sunset over indigo) and **Pitch black**.
 Coloured panels, icons, charts, the animated frame and the tab icon all change with it. The area where you compare LR and HR stays neutral grey, so
 nothing tints how you judge colour. The browser remembers your choice.
 
 ## Elevator music
 
 - It plays by default whenever anything runs: syncing, aligning, exporting or checking.
-- One icon at the top right switches it on or off. The volume is always next to it.
+- The **Music** switch at the top right turns it on or off. There is no volume slider; use the volume of your PC.
 - It is the same bossa nova as before, looping for the whole run. Version 1.1.0 also shuffled in a Mexican waltz, a Japanese koto and an Indian sitar tune.
   They sounded off, so 1.1.1 took them out until there are better ones. Their code is in git, in version 1.1.0 of `web/src/music.js`.
 - If you reload the page during a run, the browser keeps it silent until you click something.
