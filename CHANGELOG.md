@@ -1,0 +1,20 @@
+# What changed in FrameAligner
+
+Every change since 20 December 2026, newest first. Each entry links to a page that explains it in plain words.
+The code as it was at each point is in git: run `git log` in this folder.
+
+| When | What changed | Details |
+|---|---|---|
+| 20 Dec 2026 | **Everything from the code review is fixed.** Validation frames no longer leak into training, runs never mix, sync handles difficult episodes better, 4K fits in memory, and only this app's own page can control it. | [05 Review fixes](docs/changes/05-review-fixes.md) |
+| 20 Dec 2026 | **Warped frames fixed.** HR frames are no longer bent, and no longer sit half a pixel off. | [04 Warped frames](docs/changes/04-warped-frames.md) |
+| 20 Dec 2026 | **New look.** Light design, new icon, five simple steps, and fewer screens to think about. | [03 Redesign](docs/changes/03-redesign.md) |
+| 20 Dec 2026 | **A video that fails is shown and skipped.** The rest of the batch carries on. | [02 Skip failed videos](docs/changes/02-skip-failed-videos.md) |
+| 20 Dec 2026 | **Better defaults, batch sync, one-click pipeline.** The five changes asked for first. | [01 Defaults, sync and full pipeline](docs/changes/01-defaults-sync-and-full-pipeline.md) |
+
+The review itself, with the state of each finding: [Code review, 20 December 2026](docs/code-review-2026-12-20.md).
+
+## Adding to this log
+
+1. Copy the newest page in `docs/changes`, give it the next number, and write what changed, why, and how it was checked.
+2. Add a row at the top of the table above.
+3. Commit the code and the page together.
