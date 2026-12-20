@@ -18,7 +18,7 @@ nothing tints how you judge colour. The browser remembers your choice.
 
 ## Stop buttons
 
-They say what they stop: **Stop this run**, **Stop syncing**, **Stop exporting**, **Stop checking**. Syncing and exporting had none before. Music is no longer next to them.
+They say what they stop: **Stop this run**, **Stop syncing**, **Stop exporting**, **Stop checking**. Syncing and exporting had none before. They are red in every theme. Music is no longer next to them.
 
 ## Delete a project
 

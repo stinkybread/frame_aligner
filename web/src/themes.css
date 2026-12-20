@@ -26,6 +26,9 @@
   --ok-bg: #dcf0dc;
   --ok-text: #0f4d18;
   --warn-bg: #ffe6d3;
+  --stop: #b3172a;
+  --stop-hover: #921020;
+  --on-stop: #ffffff;
   --err-bg: #fde0e3;
   --err-bg-2: #fbcdd2;
   --err-text: #7c0f1d;
@@ -129,6 +132,8 @@
   --ok-bg: #1f4143;
   --ok-text: #b5f0d7;
   --warn-bg: #553248;
+  --stop: #d62a46;
+  --stop-hover: #bb1c38;
   --err-bg: #552642;
   --err-bg-2: #693053;
   --err-text: #ffc9d0;
@@ -184,6 +189,8 @@
   --ok-bg: #10301a;
   --ok-text: #b2f0bb;
   --warn-bg: #3d2210;
+  --stop: #db2340;
+  --stop-hover: #bd1832;
   --err-bg: #40141c;
   --err-bg-2: #571a25;
   --err-text: #ffc2c9;

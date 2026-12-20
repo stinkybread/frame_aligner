@@ -59,7 +59,7 @@ export default function RunView({ config, job, summary, frames, logs, version, o
               <p className="num" style={{ marginTop: 4, overflowWrap: "anywhere" }}>{sub}</p>
             </div>
             {running ? (
-              <button className="btn on-color" onClick={onCancel}><Square size={14} fill="currentColor" /> Stop this run</button>
+              <button className="btn stop" onClick={onCancel}><Square size={14} fill="currentColor" /> Stop this run</button>
             ) : (
               <div className="row wrap">
                 <button className="btn on-color" disabled={job.busy || !queue.length} onClick={onAlignOnly}>Align only</button>

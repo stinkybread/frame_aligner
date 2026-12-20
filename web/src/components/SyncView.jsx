@@ -96,7 +96,7 @@ export default function SyncView({ config, syncMap, saves, job, selectedId, setS
             {!queue.length && <p className="dim" style={{ padding: 12 }}>No videos are ticked on the Videos page.</p>}
           </div>
           {job.running && job.job_type === "sync" ? (
-            <button className="btn" style={{ width: "100%", marginTop: 14 }} onClick={onCancel}><Square size={14} fill="currentColor" /> Stop syncing, {Math.round(job.progress * 100)}%</button>
+            <button className="btn stop" style={{ width: "100%", marginTop: 14 }} onClick={onCancel}><Square size={14} fill="currentColor" /> Stop syncing, {Math.round(job.progress * 100)}%</button>
           ) : <button className="btn primary" style={{ width: "100%", marginTop: 14 }} disabled={job.busy || !chosen.length} onClick={() => onSync(chosen.map((p) => p.id))}>
             <RefreshCw size={16} /> {chosen.length === queue.length ? "Sync all" : "Sync selected"} ({chosen.length})
           </button>}

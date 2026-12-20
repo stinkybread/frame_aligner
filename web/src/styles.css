@@ -99,6 +99,8 @@ h1, h2, h3, p { margin: 0; font-weight: inherit; }
 .btn.primary:hover:not(:disabled) { background: var(--primary-hover); }
 .btn.danger { background: var(--err-bg); color: var(--red-ink); }
 .btn.danger:hover:not(:disabled) { background: var(--err-bg-2); }
+.btn.stop { background: var(--stop); color: var(--on-stop); }
+.btn.stop:hover:not(:disabled) { background: var(--stop-hover); }
 .btn.sm { height: 32px; padding: 0 12px; border-radius: 10px; font-size: 13px; }
 .btn.icon { width: 40px; padding: 0; }
 .btn.icon.sm { width: 32px; }

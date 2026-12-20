@@ -65,7 +65,7 @@ export default function ExportView({ config, setConfig, summary, job, lastExport
               </p>
             </div>
             {exporting ? (
-              <button className="btn on-color" style={{ alignSelf: "flex-start" }} onClick={onCancel}><Square size={14} fill="currentColor" /> {job.job_type === "export" ? "Stop exporting" : "Stop this run"}</button>
+              <button className="btn stop" style={{ alignSelf: "flex-start" }} onClick={onCancel}><Square size={14} fill="currentColor" /> {job.job_type === "export" ? "Stop exporting" : "Stop this run"}</button>
             ) : frames ? (
               <button className="btn on-color" style={{ alignSelf: "flex-start" }} disabled={job.busy} onClick={() => onExport(dir.trim())}>
                 <Download size={16} /> Export dataset

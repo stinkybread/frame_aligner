@@ -177,7 +177,7 @@ export default function ReviewView({ config, setConfig, target, setTarget, versi
         </div>
         <div className="row wrap">
           {checking ? (
-            <button className="btn" onClick={onCancel}><Square size={13} fill="currentColor" /> Stop checking, {Math.round(job.progress * 100)}%</button>
+            <button className="btn stop" onClick={onCancel}><Square size={13} fill="currentColor" /> Stop checking, {Math.round(job.progress * 100)}%</button>
           ) : unchecked && (
             <button className="btn" disabled={job.busy} title="Checks every video for parts that don't line up, credits in another font, missing objects and changed poses, and quarantines those frames" onClick={onRecheck}>Find LR/HR differences</button>
           )}
