@@ -198,6 +198,14 @@ def test_every_setting_is_used():
     assert all(PipelineConfig.model_validate(p["config"]).sync for p in get_presets().values())
 
 
+def test_nothing_about_this_computer_is_shown_or_built_in(client):
+    health = client.get("/api/health").json()
+    assert "gpu" not in health and isinstance(health["cuda"], bool)
+    files = [p for d in ("framealigner", "server", "tests", "web/src") for p in (ROOT / d).rglob("*") if p.suffix in (".py", ".js", ".jsx")]
+    found = [p.name for p in files if re.search(r"\b[D-Z]:\\{1,2}\w", p.read_text(encoding="utf-8"))]
+    assert not found, f"a fixed drive path in {found}"
+
+
 def test_pair_names_stay_apart():
     a, b = (VideoPairSpec(id=i, name=i, lr_path="l", hr_path="h") for i in ("ep1", "ep2"))
     ws = ProjectWorkspace("/p")

@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
-import { ChevronDown, FolderOpen, Play, Square } from "lucide-react";
+import { ChevronDown, FolderOpen, Music, Play, Square } from "lucide-react";
 import { alignedPreviewUrl, openFolder, plural } from "../api";
 import { runMessage, runStatus, totals } from "../status";
 import AlignVisual from "./AlignVisual";
@@ -17,7 +17,18 @@ function Elapsed({ job }) {
   return <span className="num">{job.running ? `${text} so far` : `Took ${text}`}</span>;
 }
 
-export default function RunView({ config, job, summary, frames, logs, version, onRunPipeline, onAlignOnly, onCancel, onGo, onOpenFrame, notify }) {
+function MusicSwitch({ on, volume, toggle, setVolume }) {
+  return (
+    <div className="music">
+      <button className="btn on-color" aria-pressed={on} title="Plays while the queue runs, and dings when it's done" onClick={toggle}>
+        <Music size={15} /> {on ? "Music on" : "Elevator music"}
+      </button>
+      {on && <input type="range" aria-label="Music volume" min={0.05} max={1} step={0.05} value={volume} onChange={(e) => setVolume(Number(e.target.value))} />}
+    </div>
+  );
+}
+
+export default function RunView({ config, job, summary, frames, logs, music, version, onRunPipeline, onAlignOnly, onCancel, onGo, onOpenFrame, notify }) {
   const log = useRef(null);
   useEffect(() => {
     if (log.current) log.current.scrollTop = log.current.scrollHeight;
@@ -59,9 +70,13 @@ export default function RunView({ config, job, summary, frames, logs, version, o
               <p className="num" style={{ marginTop: 4, overflowWrap: "anywhere" }}>{sub}</p>
             </div>
             {running ? (
-              <button className="btn on-color" onClick={onCancel}><Square size={14} fill="currentColor" /> Stop</button>
+              <div className="row wrap">
+                <MusicSwitch {...music} />
+                <button className="btn on-color" onClick={onCancel}><Square size={14} fill="currentColor" /> Stop</button>
+              </div>
             ) : (
-              <div className="row">
+              <div className="row wrap">
+                <MusicSwitch {...music} />
                 <button className="btn on-color" disabled={job.busy || !queue.length} onClick={onAlignOnly}>Align only</button>
                 <button className="btn primary" disabled={job.busy || !queue.length} onClick={onRunPipeline}><Play size={15} fill="currentColor" /> Run full pipeline</button>
               </div>
@@ -70,7 +85,7 @@ export default function RunView({ config, job, summary, frames, logs, version, o
 
           <div className="run-visual">
             <AlignVisual
-              progress={running ? job.progress : finished ? 1 : 0}
+              mode={running ? "running" : finished ? "done" : "idle"}
               text={running ? `${percent}%` : finished ? sum.kept.toLocaleString() : String(queue.length)}
               callouts={running || finished || cancelled ? [
                 { label: "Kept", value: sum.kept },
@@ -96,7 +111,7 @@ export default function RunView({ config, job, summary, frames, logs, version, o
         </section>
 
         <section className="card" style={{ display: "flex", flexDirection: "column" }}>
-          <h2 className="title" style={{ marginBottom: 8 }}>Videos</h2>
+          <h2 className="title" style={{ marginBottom: 8 }}>In the queue</h2>
           <div className="list" style={{ overflowY: "auto", flex: "1 1 0", minHeight: 220 }}>
             {queue.map((p) => {
               const st = runStatus(p, job, inRun);

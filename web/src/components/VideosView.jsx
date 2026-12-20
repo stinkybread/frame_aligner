@@ -204,8 +204,8 @@ export default function VideosView({
       <div className="split g-videos">
         <section className="card">
           <div className="card-head" style={{ alignItems: "flex-end", flexWrap: "nowrap" }}>
-            <PathInput label="LR folder" mode="lr" value={lr} onChange={setLr} onPick={pickFolder} placeholder="F:\Roujin Z\LR" />
-            <PathInput label="HR folder" mode="hr" value={hr} onChange={setHr} onPick={pickFolder} placeholder="F:\Roujin Z\HR" />
+            <PathInput label="LR folder" mode="lr" value={lr} onChange={setLr} onPick={pickFolder} placeholder="Folder with the LR videos" />
+            <PathInput label="HR folder" mode="hr" value={hr} onChange={setHr} onPick={pickFolder} placeholder="Folder with the HR videos" />
             <button className={`btn ${pairs.length ? "" : "primary"}`} disabled={scanning || sameFolder || !lr.trim() || !hr.trim()} onClick={() => scan(lr, hr)}>
               {scanning ? "Looking" : "Find pairs"}
             </button>

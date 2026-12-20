@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import { ChevronDown, SlidersHorizontal } from "lucide-react";
 import { apiJson, leftOver, plural, samePath } from "./api";
 import { matchPreset } from "./settings";
+import { useMusic } from "./useMusic";
 import Logo from "./components/Logo";
 import HomeView from "./components/HomeView";
 import VideosView from "./components/VideosView";
@@ -11,7 +12,7 @@ import ReviewView from "./components/ReviewView";
 import ExportView from "./components/ExportView";
 import SettingsDrawer from "./components/SettingsDrawer";
 
-const STEPS = [["videos", "Videos"], ["sync", "Sync"], ["run", "Run"], ["review", "Review"], ["export", "Export"]];
+const STEPS = [["videos", "Videos"], ["sync", "Sync"], ["export", "Export"], ["review", "Review"], ["run", "Queue"]];
 const IDLE = { running: false, busy: false, job_type: null, stage: "", progress: 0, message: "", pairs: {}, result: null, error: null, output_dir: "" };
 const SESSION = "framealigner.session";
 
@@ -59,6 +60,8 @@ export default function App() {
   const mine = config && samePath(rawJob.output_dir, config.output_dir);
   const job = mine ? { ...rawJob, busy: rawJob.running } : { ...IDLE, busy: rawJob.running };
   const version = mine ? rawJob.finished_at || rawJob.started_at || 0 : 0;
+
+  const music = useMusic(rawJob);
 
   const notify = (text, { error = false, undo = null } = {}) => setToast({ text, error, undo, key: Date.now() });
   useEffect(() => {
@@ -268,9 +271,9 @@ export default function App() {
   };
 
   const applyPreset = (key) => {
-    const { project_name, output_dir, pairs } = config;
+    const { project_name, output_dir, export_dir, pairs } = config;
     const old = config;
-    setConfig({ ...presets[key].config, project_name, output_dir, pairs });
+    setConfig({ ...presets[key].config, project_name, output_dir, export_dir, pairs });
     notify(`Settings changed to ${presets[key].label}.`, {
       undo: () => setConfig((prev) => ({ ...old, pairs: prev.pairs })),
     });
@@ -347,6 +350,7 @@ export default function App() {
             {...shared}
             frames={frames}
             logs={logs}
+            music={music}
             onRunPipeline={() => run("/api/jobs/pipeline")}
             onAlignOnly={() => run("/api/jobs/run")}
             onCancel={cancel}
@@ -360,7 +364,7 @@ export default function App() {
       </main>
 
       {settingsOpen && config && (
-        <SettingsDrawer config={config} setConfig={setConfig} presetLabel={presets[activePreset]?.label} device={health?.gpu || (health ? "CPU" : "")} onClose={() => setSettingsOpen(false)} />
+        <SettingsDrawer config={config} setConfig={setConfig} presetLabel={presets[activePreset]?.label} device={health ? (health.cuda ? "graphics card" : "processor") : ""} onClose={() => setSettingsOpen(false)} />
       )}
 
       {toast && (

@@ -1,17 +1,19 @@
-import React, { useEffect, useState } from "react";
+import React from "react";
 import { Download, FolderOpen } from "lucide-react";
-import { browseNative, joinPath, openFolder, plural } from "../api";
+import { browseNative, joinPath, openFolder, plural, samePath } from "../api";
 import { patchSection } from "../settings";
 import { Field, Select } from "./fields";
 import OutputOptions from "./OutputOptions";
 
 export default function ExportView({ config, setConfig, summary, job, lastExport, onExport, onGo, notify }) {
-  const [dir, setDir] = useState("");
-  useEffect(() => setDir(joinPath(config.output_dir, "EXPORT_DATASET")), [config.output_dir]);
+  // Saved with the project, because the queue exports here too. Empty means the usual folder in the project.
+  const usual = joinPath(config.output_dir, "EXPORT_DATASET");
+  const dir = config.export_dir || usual;
+  const setDir = (v) => setConfig((prev) => ({ ...prev, export_dir: v.trim() && !samePath(v, usual) ? v : "" }));
 
   const ready = config.pairs.filter((p) => p.enabled && summary[p.name]?.kept > 0);
   const frames = ready.reduce((n, p) => n + summary[p.name].kept, 0);
-  const keep = config.curation.enable_quality_ranking ? Math.max(1, Math.ceil(frames * config.curation.keep_fraction - 1e-9)) : frames;
+  const keep = config.curation.enable_quality_ranking ? Math.ceil(frames * config.curation.keep_fraction - 1e-9) : frames;
   const exporting = job.running && job.stage === "export";
   const failed = !job.running && job.job_type === "export" && job.error;
 
@@ -35,16 +37,16 @@ export default function ExportView({ config, setConfig, summary, job, lastExport
           <div className="field">
             <label htmlFor="dest">Folder</label>
             <div className="row">
-              <input id="dest" className="input grow" value={dir} onChange={(e) => setDir(e.target.value)} />
+              <input id="dest" className="input grow" value={config.export_dir} placeholder={usual} onChange={(e) => setConfig((prev) => ({ ...prev, export_dir: e.target.value }))} />
               <button className="btn icon" aria-label="Choose export folder" onClick={browse}><FolderOpen size={17} /></button>
             </div>
-            <span className="dim small">If this folder already has files, the export goes into a new numbered one next to it.</span>
+            <span className="dim small">The queue exports here too. If the folder already has files, a new numbered one is made next to it.</span>
           </div>
           <Field label="File names">
             <Select
               value={config.curation.naming_scheme}
               onChange={(v) => setConfig(patchSection("curation", { naming_scheme: v }))}
-              options={[["prefixed", "Video name and number, akira_00001.png"], ["sequential", "Number only, 000001.png"], ["hash", "Content hash, a1b2c3d4e5.png"]]}
+              options={[["prefixed", "Video name and number, episode1_00001.png"], ["sequential", "Number only, 000001.png"], ["hash", "Content hash, a1b2c3d4e5.png"]]}
             />
           </Field>
         </section>
@@ -59,15 +61,15 @@ export default function ExportView({ config, setConfig, summary, job, lastExport
               <div style={{ fontSize: 16 }}>{exporting ? "Exporting" : "Pairs to export"}</div>
               <div className="big num" style={{ fontSize: 72, marginTop: 12 }}>{exporting ? `${Math.round(job.progress * 100)}%` : keep.toLocaleString()}</div>
               <p style={{ marginTop: 10 }} className="num">
-                {exporting ? job.message : !frames ? "No kept frames yet." : keep < frames ? `The best of ${frames.toLocaleString()} kept frames from ${plural(ready.length, "video")}` : `Every kept frame from ${plural(ready.length, "video")}`}
+                {exporting ? job.message : !frames ? "Nothing aligned yet. Choose what you want here, then run the queue: it exports when it’s done." : keep < frames ? `The best of ${frames.toLocaleString()} kept frames from ${plural(ready.length, "video")}` : `Every kept frame from ${plural(ready.length, "video")}`}
               </p>
             </div>
             {frames || exporting ? (
-              <button className="btn on-color" style={{ alignSelf: "flex-start" }} disabled={job.busy || !dir.trim()} onClick={() => onExport(dir.trim())}>
+              <button className="btn on-color" style={{ alignSelf: "flex-start" }} disabled={job.busy} onClick={() => onExport(dir.trim())}>
                 <Download size={16} /> {exporting ? "Exporting" : "Export dataset"}
               </button>
             ) : (
-              <button className="btn on-color" style={{ alignSelf: "flex-start" }} onClick={() => onGo("run")}>Go to Run</button>
+              <button className="btn on-color" style={{ alignSelf: "flex-start" }} onClick={() => onGo("run")}>Go to the queue</button>
             )}
           </section>
           {failed && <div className="notice"><strong>Export failed.</strong> {job.error}</div>}

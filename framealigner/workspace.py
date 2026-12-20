@@ -363,7 +363,7 @@ class ProjectWorkspace:
 # LIST OF KNOWN PROJECTS
 # ============================================================================
 
-DEFAULT_PROJECTS_ROOT = Path(r"D:\FrameAligner_Projects")
+DEFAULT_PROJECTS_ROOT = Path.home() / "FrameAligner Projects"  # until another folder is chosen
 _REGISTRY_FILE = Path.home() / ".framealigner_studio.json"
 
 

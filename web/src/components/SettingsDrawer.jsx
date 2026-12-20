@@ -110,7 +110,7 @@ export default function SettingsDrawer({ config, setConfig, presetLabel, device,
         <div className="drawer-head">
           <div>
             <h2 className="title">Settings</h2>
-            <span className="dim small">{presetLabel ? `Matches ${presetLabel}` : "Customised"}. Saved as you go.{device && ` Running on ${device}.`}</span>
+            <span className="dim small">{presetLabel ? `Matches ${presetLabel}` : "Customised"}. Saved as you go.{device && ` Uses your ${device}.`}</span>
           </div>
           <button className="btn icon" onClick={onClose} aria-label="Close settings"><X size={18} /></button>
         </div>

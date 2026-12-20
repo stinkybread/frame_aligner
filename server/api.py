@@ -138,20 +138,16 @@ class LiveColorPreviewRequest(BaseModel):
 
 @app.get("/api/health")
 def health():
-    gpu_name = None
     cuda_ok = False
     try:
         import torch
         cuda_ok = bool(torch.cuda.is_available())
-        if cuda_ok:
-            gpu_name = torch.cuda.get_device_name(0)
     except Exception:
         pass
     return {
         "status": "ok",
         "version": __version__,
         "cuda": cuda_ok,
-        "gpu": gpu_name,
         "pyav": av.__version__,
         "opencv": cv2.__version__,
         "job": runner.state,
@@ -466,6 +462,18 @@ def _prepare(cfg: PipelineConfig, pair_ids: Optional[List[str]] = None) -> tuple
     return ws, targets
 
 
+def _export_root(ws: ProjectWorkspace, wanted: str) -> Path:
+    """The folder to export to. Checked before a job starts, so a bad one doesn't surface hours later."""
+    if not wanted.strip():
+        return ws.root / "EXPORT_DATASET"
+    path = Path(wanted.strip())
+    if not path.is_absolute():
+        raise HTTPException(status_code=400, detail=f"The export folder needs its full path, not just {wanted}.")
+    if not Path(path.anchor).exists():
+        raise HTTPException(status_code=400, detail=f"The export folder is on {path.anchor}, which isn't available. Choose another on the Export page.")
+    return path
+
+
 def _export(ws, cfg, pairs, wanted: Path, emit, is_cancelled) -> dict:
     """Export into `wanted`, or the next free numbered folder if that already has files."""
     path = free_export_dir(wanted)
@@ -508,6 +516,7 @@ def start_full_pipeline_job(req: ProjectActionRequest):
     """One-click run: sync -> align & QC -> curated export, using the project's settings."""
     cfg = req.config
     ws, targets = _prepare(cfg, req.pair_ids)
+    export_root = _export_root(ws, cfg.export_dir)
 
     # Share of the overall progress bar given to each step
     sync_end, align_end = 0.15, 0.90
@@ -545,7 +554,7 @@ def start_full_pipeline_job(req: ProjectActionRequest):
         emit({"type": "log", "message": "Step 3/3: exporting"})
         try:
             result["export"] = _export(
-                ws, cfg, [p for p in synced if p.id in aligned], ws.root / "EXPORT_DATASET",
+                ws, cfg, [p for p in synced if p.id in aligned], export_root,
                 _scaled_emit(emit, align_end, 1.0, "Step 3/3 - "), is_cancelled,
             )
         except JobCancelled:
@@ -558,15 +567,14 @@ def start_full_pipeline_job(req: ProjectActionRequest):
 @app.post("/api/jobs/export")
 def start_export_job(req: ExportRequest):
     cfg = req.config
-    if not req.export_dir.strip():
-        raise HTTPException(status_code=400, detail="Choose a folder to export to.")
     ws, targets = _prepare(cfg)
+    export_root = _export_root(ws, req.export_dir)
     ready = [p for p in targets if ws.kept_records(p.name)]
     if not ready:
         raise HTTPException(status_code=400, detail="No aligned pairs ready to export")
 
     def _task(emit, is_cancelled):
-        return _export(ws, cfg, ready, Path(req.export_dir.strip()), emit, is_cancelled)
+        return _export(ws, cfg, ready, export_root, emit, is_cancelled)
 
     return _start_job("export", cfg, _task)
 

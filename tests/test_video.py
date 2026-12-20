@@ -89,7 +89,7 @@ def test_hdr_curves_and_colours():
 # ---------------------------------------------------------------- timelines
 
 def test_small_edits_split_the_timeline_and_strays_do_not():
-    """Offsets like those in Sherlock Hound episode 09: about 3.3 s, then 2.75 s, then 2 s."""
+    """Offsets like those of a real LaserDisc and Blu-ray pair: about 3.3 s, then 2.75 s, then 2 s."""
     def off(t):
         return 0.0 if t < 96 else 3.35 if t < 789 else 2.75 if t < 1041 else 2.0
     anchors = [SyncAnchor(float(t), t + off(t), 0.92) for t in range(20, 1500, 45)]
@@ -178,6 +178,18 @@ def test_full_pipeline_skips_the_broken_video_and_exports(show, client):
     old = list((ws.pair_dir("ep01") / "previous").iterdir())
     assert len(old) == 1 and len(names(old[0] / "aligned" / "LR")) == kept
     assert len(ws.kept_records("ep01")) == kept
+
+
+def test_queue_exports_to_the_chosen_folder(show, client, tmp_path):
+    ws, cfg = show
+    cfg.pairs = cfg.pairs[:1]
+    cfg.export_dir = "just a name"
+    r = client.post("/api/jobs/pipeline", json={"config": cfg.model_dump()})
+    assert r.status_code == 400 and "full path" in r.json()["detail"]  # said now, not after hours of aligning
+    cfg.export_dir = str(tmp_path / "datasets" / "show")
+    res = job(client, "/api/jobs/pipeline", cfg)["result"]
+    assert res["export"]["export_dir"] == cfg.export_dir and (tmp_path / "datasets" / "show" / "manifest.json").is_file()
+    assert ws.load_config().export_dir == cfg.export_dir
 
 
 def test_stop_is_honest(show, client):

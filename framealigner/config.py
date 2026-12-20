@@ -190,6 +190,7 @@ class PipelineConfig(BaseModel):
     settings_version: int = 2
     project_name: str = "Untitled Dataset"
     output_dir: str = ""
+    export_dir: str = ""                  # empty = EXPORT_DATASET inside the project
     pairs: List[VideoPairSpec] = Field(default_factory=list)
     preprocess: PreprocessConfig = Field(default_factory=PreprocessConfig)
     sync: SyncConfig = Field(default_factory=SyncConfig)

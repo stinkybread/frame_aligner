@@ -56,7 +56,7 @@ export default function HomeView({ currentDir, presets, jobDir, onOpened, onCont
             <p style={{ color: "#5c2540", marginTop: 6 }}>One per movie or show.</p>
           </div>
           <Field label="Name">
-            <input className="input" autoFocus placeholder="Roujin Z" value={name} onChange={(e) => setName(e.target.value)} />
+            <input className="input" autoFocus placeholder="Movie or show" value={name} onChange={(e) => setName(e.target.value)} />
           </Field>
           <Field label="Source type">
             <Select value={preset} onChange={setPreset} options={Object.entries(presets).map(([k, p]) => [k, p.label])} />

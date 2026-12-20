@@ -182,6 +182,10 @@ input[type="range"] { width: 100%; accent-color: var(--magenta); }
 .run-visual { flex: 1; min-height: 300px; display: grid; place-items: center; position: relative; }
 .run-visual svg { width: 100%; max-width: 900px; height: auto; display: block; }
 .dots { font-family: "Doto", var(--font); font-weight: 900; }
+.hop { opacity: 0; animation: hop 0.9s cubic-bezier(0.5, 0, 0.3, 1); }
+@keyframes hop { from { offset-distance: 0%; opacity: 1; } 80% { opacity: 1; } to { offset-distance: 100%; opacity: 0; } }
+.music { display: inline-flex; align-items: center; border-radius: 13px; background: var(--surface); }
+.music input { width: 84px; margin: 0 14px 0 2px; }
 .ruler { display: flex; gap: 5px; }
 .ruler span { flex: 1; border-radius: 99px; height: 7px; background: rgba(42, 10, 24, 0.2); }
 .ruler span.now { background: var(--ink); }

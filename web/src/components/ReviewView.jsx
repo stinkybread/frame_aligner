@@ -142,7 +142,7 @@ export default function ReviewView({ config, setConfig, target, setTarget, versi
         <section className="card">
           <div className="card-head"><h1 className="title">Review frames</h1>{picker}</div>
           <div className="empty">{pairName ? `${pairName} has no aligned frames yet. ` : "No videos yet. "}
-            <button className="link" onClick={() => onGo(pairName ? "run" : "videos")}>{pairName ? "Go to Run" : "Add videos"}</button>
+            <button className="link" onClick={() => onGo(pairName ? "run" : "videos")}>{pairName ? "Go to the queue" : "Add videos"}</button>
           </div>
         </section>
       </div>

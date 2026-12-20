@@ -1,8 +1,8 @@
 r"""
-Real-world validation on one of your own LR/HR pairs (Akira, if it's in F:\Laserdisc Datasets).
+Real-world validation on one of your own LR/HR pairs.
 
-    set FRAMEALIGNER_TEST_LR=F:\Show\LR\ep1.mkv
-    set FRAMEALIGNER_TEST_HR=F:\Show\HR\ep1.mkv
+    set FRAMEALIGNER_TEST_LR=path\to\LR\video.mkv
+    set FRAMEALIGNER_TEST_HR=path\to\HR\video.mkv
     python -m pytest tests/test_real_pair.py -s
 
 Tests:
@@ -27,13 +27,13 @@ from framealigner.sampler import stream_matched_pairs
 from framealigner.sync import analyze_sync
 from framealigner.video import build_transform, probe_video
 
-LR_PATH = Path(os.environ.get("FRAMEALIGNER_TEST_LR", r"F:\Laserdisc Datasets\LR\akira.mkv"))
-HR_PATH = Path(os.environ.get("FRAMEALIGNER_TEST_HR", r"F:\Laserdisc Datasets\HR\akira.mkv"))
+LR_PATH = Path(os.environ.get("FRAMEALIGNER_TEST_LR", "not set"))
+HR_PATH = Path(os.environ.get("FRAMEALIGNER_TEST_HR", "not set"))
 
 
 @pytest.mark.skipif(
     not (LR_PATH.exists() and HR_PATH.exists()),
-    reason=f"no test pair at {LR_PATH}; set FRAMEALIGNER_TEST_LR and FRAMEALIGNER_TEST_HR",
+    reason="set FRAMEALIGNER_TEST_LR and FRAMEALIGNER_TEST_HR to two videos",
 )
 def test_real_pair():
 
@@ -55,7 +55,7 @@ def test_real_pair():
         print(f"  {m}")
     for i, seg in enumerate(sol.time_map.segments):
         print(f"  Seg {i+1}: LR [{seg.lr_start:.1f}s .. {seg.lr_end:.1f}s] -> t_hr = {seg.a:.5f}*t_lr + {seg.b:+.2f}s (n={seg.n_anchors}, score={seg.mean_score:.3f})")
-    assert sol.ok, "Sync failed on Akira!"
+    assert sol.ok, "Sync failed"
 
     print("\n=== 3. STREAM MATCHING + SUB-PIXEL ALIGNMENT (2-min slice) ===")
     lr_tf = build_transform(lr_info, "lr", prep_cfg, pre_crop=sol.lr_border_crop, post_crop=sol.lr_fov_crop)

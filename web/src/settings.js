@@ -1,5 +1,5 @@
 const clean = (cfg) => {
-  const { project_name, output_dir, pairs, ...rest } = cfg;
+  const { project_name, output_dir, export_dir, pairs, ...rest } = cfg;
   return rest;
 };
 const stable = (v) => {

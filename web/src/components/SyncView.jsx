@@ -115,7 +115,7 @@ export default function SyncView({ config, syncMap, saves, job, selectedId, setS
                 <button className="btn" disabled={job.busy || !active.enabled} onClick={() => onSync([active.id])}>
                   <RefreshCw size={15} /> {sol ? "Sync again" : "Sync this video"}
                 </button>
-                {sol?.ok && <button className="btn" onClick={() => onGo("run")}>Continue to Run</button>}
+                {sol?.ok && <button className="btn" onClick={() => onGo("export")}>Continue to Export</button>}
               </div>
             </div>
             {status.error && <div className="notice"><strong>Sync failed.</strong> {status.error}</div>}
