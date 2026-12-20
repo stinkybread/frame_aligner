@@ -238,6 +238,45 @@ def test_preview_follows_settings(show, client):
     assert not client.get("/api/preview/sync-meta", params=q).json()["aligned"]
 
 
+def test_launcher_picks_a_free_port_and_knows_itself(monkeypatch, capsys):
+    import json
+    import socket
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    import app
+
+    class Other(BaseHTTPRequestHandler):
+        answer = {"hello": "another program"}
+
+        def do_GET(self):
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(json.dumps(self.answer).encode())
+
+        def log_message(self, *_):
+            pass
+
+    server = HTTPServer(("127.0.0.1", 0), Other)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    port, started = server.server_address[1], []
+    monkeypatch.setattr(app, "PORT", port)
+    monkeypatch.setattr(app.uvicorn, "run", lambda *a, **k: started.append(k["port"]))
+    monkeypatch.setattr("sys.argv", ["app.py", "--no-browser"])
+    try:
+        app.main()
+        assert len(started) == 1 and started[0] != port  # taken by something else: use the next one
+        Other.answer = {"status": "ok", "job": {}}
+        app.main()
+        assert len(started) == 1 and "already running" in capsys.readouterr().out
+    finally:
+        server.shutdown()
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        s.listen()
+        assert not app.is_free("127.0.0.1", s.getsockname()[1])
+
+
 def test_server_starts_from_the_command_line():
     code = "import app, uvicorn; uvicorn.run = lambda *a, **k: print('would serve', k['host'], k['port']); app.main()"
     import sys

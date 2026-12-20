@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import importlib.util
 import logging
 import os
 import subprocess
@@ -149,6 +150,7 @@ def health():
         "status": "ok",
         "version": __version__,
         "cuda": cuda_ok,
+        "raft": cuda_ok and importlib.util.find_spec("torchvision") is not None,
         "pyav": av.__version__,
         "opencv": cv2.__version__,
         "job": runner.state,

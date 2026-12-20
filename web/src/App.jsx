@@ -368,7 +368,7 @@ export default function App() {
       </main>
 
       {settingsOpen && config && (
-        <SettingsDrawer config={config} setConfig={setConfig} presetLabel={presets[activePreset]?.label} device={health ? (health.cuda ? "graphics card" : "processor") : ""} onClose={() => setSettingsOpen(false)} />
+        <SettingsDrawer config={config} setConfig={setConfig} presetLabel={presets[activePreset]?.label} raft={health ? health.raft : true} device={health ? (health.cuda ? "graphics card" : "processor") : ""} onClose={() => setSettingsOpen(false)} />
       )}
 
       {toast && (

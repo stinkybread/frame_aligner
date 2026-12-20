@@ -8,3 +8,4 @@ backups/
 
 # Leftovers from interrupted saves
 *.tmp
+packages/

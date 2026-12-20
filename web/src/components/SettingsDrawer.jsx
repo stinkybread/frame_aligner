@@ -11,7 +11,7 @@ const GROUPS = [
   ["Essentials", [
     sel("align", "scale", "HR to LR scale", [[1, "1×, same size"], [2, "2×, 540p to 1080p"], [3, "3×"], [4, "4×, 540p to 4K"]], { numeric: true }),
     sel("sampling", "mode", "Pick frames by", [["scene", "Scene cuts"], ["interval", "Fixed interval"]]),
-    sel("align", "flow_method", "Fine warp", [["dis", "DIS optical flow (fast)"], ["raft", "GPU RAFT (most precise)"], ["none", "None, global fit only"]]),
+    sel("align", "flow_method", "Fine warp", [["dis", "DIS optical flow (fast)"], ["raft", "GPU RAFT (for wobbly video)"], ["none", "None, global fit only"]]),
     sel("preprocess", "deinterlace_mode", "Deinterlace", [["auto", "Auto-detect"], ["none", "Off"], ["lr", "LR only"], ["hr", "HR only"], ["both", "Both"]]),
     tog("sampling", "enable_live_blend_gate", "Blend gate", "Rejects field and telecine blends before alignment"),
     tog("qc", "enable_ghost_check", "Ghost quarantine", "Sets aside frames with ghosting; you can restore them"),
@@ -56,7 +56,7 @@ const GROUPS = [
   ]],
 ];
 
-export default function SettingsDrawer({ config, setConfig, presetLabel, device, onClose }) {
+export default function SettingsDrawer({ config, setConfig, presetLabel, device, raft, onClose }) {
   const ref = useRef(null);
   useEffect(() => {
     const before = document.activeElement;
@@ -94,7 +94,7 @@ export default function SettingsDrawer({ config, setConfig, presetLabel, device,
       <Field key={f.k} label={f.label} className={f.full ? "full" : ""}>
         {f.type === "select" ? (
           <Select
-            options={f.options.some(([v]) => v === value) ? f.options : [[value, String(value)], ...f.options]}
+            options={(f.options.some(([v]) => v === value) ? f.options : [[value, String(value)], ...f.options]).map(([v, label]) => [v, v === "raft" && !raft ? "GPU RAFT (not installed, uses DIS)" : label])}
             value={value}
             onChange={(v) => set(f.numeric ? Number(v) : v)}
           />

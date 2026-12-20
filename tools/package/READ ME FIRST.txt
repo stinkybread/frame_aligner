@@ -1,0 +1,61 @@
+FrameAligner
+============
+
+Makes training pairs for super resolution from two versions of the same video:
+a low quality one (LR) and a high quality one (HR). It lines them up in time and
+in the picture, checks every pair, and exports a ready-made dataset.
+
+
+START
+-----
+1. Right-click the zip and choose "Extract All". Don't start it from inside the zip.
+2. Open the new folder and double-click "Start FrameAligner".
+   Windows may say it protected your PC, because this isn't a signed program.
+   Choose "More info", then "Run anyway".
+3. The first start downloads about 150 MB and takes a few minutes. With an NVIDIA
+   graphics card it first asks if you also want GPU alignment, which is 3 GB more.
+   If you're not sure, choose 1. After that it starts in seconds, without internet.
+4. Your browser opens by itself. Keep the black window open while you work, and
+   close it to stop.
+
+
+TRY IT
+------
+1. Put the LR videos in one folder and the HR videos in another. Two videos belong
+   together when their names are the same: LR\episode1.mkv and HR\episode1.mkv.
+2. Create a project, choose both folders and click "Find pairs".
+3. Click "Run full pipeline" on the Queue page. For a quick first try, set the LR
+   end time of one video on the Videos page to a minute or two, and untick the rest.
+4. Look through the result on the Review page. The dataset is in the project folder.
+
+Your videos are only read, never changed. Everything stays on your PC.
+
+
+GPU ALIGNMENT (OPTIONAL)
+------------------------
+An extra way to straighten video that wobbles, for NVIDIA cards. Add it any time by
+double-clicking "Add GPU alignment". Then open Settings in the app and
+set "Fine warp" to "GPU RAFT". Nothing else needs a graphics card.
+
+
+WHAT YOU NEED
+-------------
+- Windows 10 or 11, 64-bit
+- About 1 GB for the program (8 GB with GPU alignment), and plenty more for the images it makes:
+  expect several hundred MB per episode
+- 8 GB of memory, or 16 GB for 4K video
+
+
+IF SOMETHING GOES WRONG
+-----------------------
+- The page doesn't open: go to the address shown in the black window.
+- Setup fails at "import cv2": on an "N" edition of Windows, install the Media
+  Feature Pack from Windows Settings, then start again.
+- A video fails: the Queue page says why, and the others carry on.
+
+
+REMOVE IT
+---------
+Delete this folder. Your projects are kept separately, in "FrameAligner Projects"
+in your user folder unless you chose another place. A small file there called
+.framealigner_studio.json remembers your recent projects.
