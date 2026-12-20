@@ -1,0 +1,41 @@
+# 10 Themes, music and deleting
+
+21 December 2026
+
+## Themes
+
+The palette button at the top right has four: **Rose** (the one you know), **Sky** (light blue), **Dusk** (sunset over indigo) and **Pitch black**.
+Coloured panels, icons, charts, the animated frame and the tab icon all change with it. The area where you compare LR and HR stays neutral grey, so
+nothing tints how you judge colour. The browser remembers your choice.
+
+## Elevator music
+
+- It plays by default whenever anything runs: syncing, aligning, exporting or checking.
+- One icon at the top right switches it on or off. The volume is always next to it.
+- Four tunes, shuffled: bossa nova, Mexican waltz, Japanese koto and Indian sitar. All were written for FrameAligner and are played by the browser.
+- If you reload the page during a run, the browser keeps it silent until you click something.
+
+## Stop buttons
+
+They say what they stop: **Stop this run**, **Stop syncing**, **Stop exporting**, **Stop checking**. Syncing and exporting had none before. Music is no longer next to them.
+
+## Delete a project
+
+The bin on a project card asks first.
+
+- **Box not ticked:** the project leaves the list and everything stays on disk. Opening its folder brings it back.
+- **Box ticked:** also deletes what FrameAligner made in that folder: frames, the dataset exported inside it, syncs and settings. This can't be undone.
+
+It never deletes your videos, other files in the folder, or datasets exported somewhere else. A project can't be deleted while it runs.
+
+## A blank page on some Windows PCs
+
+Found by a friend. Another program can register `.js` files in Windows as plain text, and browsers refuse to run those. FrameAligner now sets the
+right types itself.
+
+## How it was checked
+
+A full run in a real browser, with every page looked at in the themes. Text colours were measured for contrast. The tunes were checked for
+loudness, distortion and load (under a tenth of one processor core), but not by ear.
+
+**Main files:** `web/src/themes.css`, `web/src/themes.js`, `web/src/music.js`, `web/src/components/` (`ThemePicker`, `MusicControl`, `DeleteProject`), `framealigner/workspace.py`, `server/api.py`

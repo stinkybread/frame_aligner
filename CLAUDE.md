@@ -5,5 +5,6 @@
 - **Reproduce first, then fix, then add a test.** Run `python -m pytest tests` before committing.
 - The page in `web/src` is served from `web/dist`. After changing it: `cd web`, `npm install`, `npm run build`, and commit `dist` too.
 - Colour, ranking and ghost checks come from SRDC9. Keep their numbers the same unless the change log says why not.
-- Never delete a user's frames. Old runs move to `pairs/<video>/previous`.
+- Never delete a user's frames. Old runs move to `pairs/<video>/previous`. The one exception is Delete project with its box ticked.
+- Every colour is a variable in `web/src/themes.css`, set for all four themes. The comparison stage stays neutral grey in each.
 - A failed video is shown and skipped; it never stops the batch.

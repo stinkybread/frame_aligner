@@ -140,9 +140,9 @@ export default function AlignVisual({ mode, text, callouts = [] }) {
             <path d={line} fill="none" stroke="#fff" strokeWidth="1.5" strokeLinejoin="round" />
             <circle cx={ex} cy={ey} r="4.5" fill="#fff" />
             <Hop path={hop} value={c.value} />
-            <rect x={x} y={y} width="190" height="72" rx="17" fill="#fff" fillOpacity="0.93" />
-            <text x={x + 18} y={y + 27} fontSize="14.5" fill="#6d5862">{c.label}</text>
-            <text x={x + 18} y={y + 55} fontSize="25" fontWeight="500" fill="#2a0a18" className="num">{c.value.toLocaleString()}</text>
+            <rect x={x} y={y} width="190" height="72" rx="17" fill="var(--note)" />
+            <text x={x + 18} y={y + 27} fontSize="14.5" fill="var(--note-label)">{c.label}</text>
+            <text x={x + 18} y={y + 55} fontSize="25" fontWeight="500" fill="var(--note-value)" className="num">{c.value.toLocaleString()}</text>
           </g>
         );
       })}

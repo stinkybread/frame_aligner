@@ -5,6 +5,10 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <meta name="theme-color" content="#f4f4f3" />
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <script>
+      // Before the first paint, so a dark theme never flashes white
+      try { document.documentElement.dataset.theme = localStorage.getItem("framealigner.theme") || "rose"; } catch {}
+    </script>
     <title>FrameAligner Studio</title>
   </head>
   <body>

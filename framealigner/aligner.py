@@ -28,6 +28,7 @@ import cv2
 import numpy as np
 
 from .config import AlignConfig
+from .distortion import Distortion
 from .utils import Rect, largest_inscribed_rectangle
 
 # How much edge evidence an area needs before the local warp is allowed to move it
@@ -434,15 +435,45 @@ def _flow_quality_metrics(flow: np.ndarray) -> Tuple[float, float]:
 # MAIN SUB-PIXEL ALIGNMENT ENTRY POINT
 # ============================================================================
 
+def fit_whole_frame(src_img: np.ndarray, dst_img: np.ndarray) -> Optional[np.ndarray]:
+    """2x3 matrix that places src on dst by shift and size alone, or None."""
+    return _estimate_global_transform(src_img, dst_img, model="scale_shift")[0]
+
+
+def _apply_matrix(m: np.ndarray, x: np.ndarray, y: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    """Send points through a 3x3 matrix."""
+    z = m[2, 0] * x + m[2, 1] * y + m[2, 2]
+    return (m[0, 0] * x + m[0, 1] * y + m[0, 2]) / z, (m[1, 0] * x + m[1, 1] * y + m[1, 2]) / z
+
+
+def _distorted_map(
+    x: np.ndarray, y: np.ndarray, m_inv: np.ndarray, distortion: Distortion, lr_size: Tuple[int, int], warp_hr: bool,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """For points in the reference picture, where to read in the one being warped, through the tape's distortion."""
+    look = lambda f, a, b: cv2.remap(f, a.astype(np.float32), b.astype(np.float32), cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)  # noqa: E731
+    if warp_hr:  # LR position -> undistorted position -> HR
+        fx, fy = distortion.field(*lr_size)
+        sx, sy = _apply_matrix(m_inv, x + look(fx, x, y), y + look(fy, x, y))
+    else:        # HR position -> undistorted position -> LR
+        qx, qy = _apply_matrix(m_inv, x, y)
+        ix, iy = distortion.inverse(*lr_size)
+        # Outside the picture the lookup would stick to the border and look valid
+        outside = (qx < 0) | (qy < 0) | (qx > lr_size[0] - 1) | (qy > lr_size[1] - 1)
+        sx, sy = np.where(outside, -100.0, look(ix, qx, qy)), np.where(outside, -100.0, look(iy, qx, qy))
+    return sx.astype(np.float32), sy.astype(np.float32)
+
+
 def align_pair(
     lr_img: np.ndarray,
     hr_img: np.ndarray,
     cfg: AlignConfig,
+    distortion: Optional[Distortion] = None,
 ) -> AlignResult:
     """
     Sub-pixel align an (LR, HR) image pair.
       - mode == 'warp_hr' (default, Mode 0): warps HR onto (scale * LR), LR untouched!
       - mode == 'warp_lr' (Mode 1): warps LR onto (HR / scale), HR untouched.
+    `distortion` is what distortion.measure found for this video, if anything.
     """
     scale = max(1, int(cfg.scale))
     ncc_before = _norm_luma_ncc(lr_img, hr_img)
@@ -458,21 +489,27 @@ def align_pair(
     dst_h, dst_w = dst_img.shape[:2]
     src_h, src_w = src_img.shape[:2]
 
+    # The whole-frame fit is made on an undistorted LR. The output always uses the original.
+    fit_src, fit_dst = src_img, dst_img
+    if distortion is not None:
+        straight = distortion.straighten(lr_img)
+        fit_src, fit_dst = (src_img, straight) if cfg.mode == "warp_hr" else (straight, dst_img)
+
     # 1. Global geometric transform: src -> dst
-    M, n_inliers = _estimate_global_transform(src_img, dst_img, model=cfg.geometric_model)
+    M, n_inliers = _estimate_global_transform(fit_src, fit_dst, model=cfg.geometric_model)
     if M is None:
         return AlignResult(ok=False, reason="global_feature_match_failed", ncc_before=ncc_before)
 
     is_homography = (cfg.geometric_model == "homography")
     rotates = not is_homography and _has_rotation(M)
     # Report what was actually used: scale_shift becomes affine when the pair is tilted
-    method_parts = ["affine" if rotates else cfg.geometric_model]
+    method_parts = (["tape"] if distortion is not None else []) + ["affine" if rotates else cfg.geometric_model]
 
     # 2. Sub-pixel gradient-domain ECC refinement (for affine / scale_shift)
     if cfg.enable_ecc_refine and not is_homography:
-        src_preview = cv2.warpAffine(src_img, M, (dst_w, dst_h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+        src_preview = cv2.warpAffine(fit_src, M, (dst_w, dst_h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
         delta_M = _ecc_refine_affine(
-            src_preview, dst_img, iterations=cfg.ecc_iterations,
+            src_preview, fit_dst, iterations=cfg.ecc_iterations,
             allow_rotation=rotates,
         )
         if delta_M is not None:
@@ -480,14 +517,20 @@ def align_pair(
             M3 = np.vstack([M, [0.0, 0.0, 1.0]])
             D3 = np.vstack([delta_M, [0.0, 0.0, 1.0]])
             refined = (D3 @ M3)[:2, :]
-            src_refined = cv2.warpAffine(src_img, refined, (dst_w, dst_h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
-            if _gradient_ncc(src_refined, dst_img) >= _gradient_ncc(src_preview, dst_img):
+            src_refined = cv2.warpAffine(fit_src, refined, (dst_w, dst_h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+            if _gradient_ncc(src_refined, fit_dst) >= _gradient_ncc(src_preview, fit_dst):
                 M = refined
                 method_parts.append("ecc")
 
     # 3. Compute valid region mask in dst coords after global warp
     ones = np.full((src_h, src_w), 255, dtype=np.uint8)
-    if is_homography:
+    m_inv = np.linalg.inv(M if is_homography else np.vstack([M, [0.0, 0.0, 1.0]]))
+    lr_size = (lr_img.shape[1], lr_img.shape[0])
+    if distortion is not None:
+        gx, gy = np.meshgrid(np.arange(dst_w, dtype=np.float32), np.arange(dst_h, dtype=np.float32))
+        sx, sy = _distorted_map(gx, gy, m_inv, distortion, lr_size, cfg.mode == "warp_hr")
+        valid_mask = ((sx >= 0) & (sy >= 0) & (sx <= src_w - 1) & (sy <= src_h - 1)).astype(np.uint8) * 255
+    elif is_homography:
         valid_mask = cv2.warpPerspective(ones, M, (dst_w, dst_h), flags=cv2.INTER_NEAREST, borderValue=0)
     else:
         valid_mask = cv2.warpAffine(ones, M, (dst_w, dst_h), flags=cv2.INTER_NEAREST, borderValue=0)
@@ -530,7 +573,12 @@ def align_pair(
         [0.0, 0.0, 1.0],
     ], dtype=np.float64)
 
-    if is_homography:
+    if distortion is not None:
+        # Fit and distortion in one step, so HR is only resampled once
+        gx, gy = np.meshgrid(np.arange(out_w, dtype=np.float32), np.arange(out_h, dtype=np.float32))
+        sx, sy = _distorted_map((gx - half) / out_scale + l, (gy - half) / out_scale + t, m_inv, distortion, lr_size, cfg.mode == "warp_hr")
+        src_warped = cv2.remap(src_img, sx, sy, cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE)
+    elif is_homography:
         M_out = shift_scale @ M
         src_warped = cv2.warpPerspective(src_img, M_out, (out_w, out_h), flags=cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE)
     else:

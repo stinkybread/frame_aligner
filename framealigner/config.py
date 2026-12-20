@@ -104,6 +104,8 @@ class AlignConfig(BaseModel):
     enable_ecc_refine: bool = True
     ecc_iterations: int = 60
 
+    correct_distortion: bool = True       # undo a stretch that the LR transfer has in every frame
+
     # Local non-rigid refinement (analog capture weave / lens warp)
     flow_method: Literal["none", "dis", "raft"] = "dis"
     flow_smooth_sigma: float = 12.0       # smooths flow so cel lines don't bend locally
@@ -135,6 +137,8 @@ class QCConfig(BaseModel):
     ghost_color_share_thr: float = 0.16
 
     enable_content_check: bool = True     # LR and HR must show the same thing everywhere
+
+    enable_lineup_check: bool = True      # every part of the picture must line up, not just most of it
 
     # Alignment artifact QC
     enable_artifact_qc: bool = True

@@ -8,6 +8,7 @@ import asyncio
 import base64
 import importlib.util
 import logging
+import mimetypes
 import os
 import subprocess
 import sys
@@ -43,6 +44,9 @@ from framealigner.workspace import (
     ProjectFileError,
     ProjectWorkspace,
     count_records,
+    delete_project_files,
+    describe_project_files,
+    forget_project,
     is_plain_name,
     list_known_projects,
     norm_path_key,
@@ -56,6 +60,15 @@ from .runner import JobRunner
 
 runner = JobRunner()
 WEB_DIST = Path(__file__).resolve().parent.parent / "web" / "dist"
+
+# Windows takes file types from its registry, where another program can have set .js to plain text.
+# Browsers refuse to run a module script sent as plain text, and the page stays blank.
+mimetypes.init()
+for _ext, _mime in (
+    (".js", "application/javascript"), (".mjs", "application/javascript"), (".css", "text/css"),
+    (".svg", "image/svg+xml"), (".woff2", "font/woff2"),
+):
+    mimetypes.add_type(_mime, _ext)
 
 
 @asynccontextmanager
@@ -103,6 +116,11 @@ class CreateProjectRequest(BaseModel):
     name: str
     base_dir: str
     preset: Optional[str] = "anime_ld_bd"
+
+
+class DeleteProjectRequest(BaseModel):
+    path: str
+    delete_files: bool = False
 
 
 class DetectSiblingRequest(BaseModel):
@@ -314,6 +332,36 @@ def api_create_project(req: CreateProjectRequest):
         raise HTTPException(status_code=400, detail=f"Could not create {proj_dir}: {exc.strerror or exc}")
     register_recent_project(proj_dir, base_dir=base)
     return _build_project_payload(ws, cfg)
+
+
+@app.get("/api/projects/files")
+def api_project_files(path: str = Query(...)):
+    """What "delete files" would delete, for the confirmation."""
+    if not path.strip() or not ProjectWorkspace(path).exists():
+        raise HTTPException(status_code=404, detail="This project's folder isn't there any more.")
+    return describe_project_files(path)
+
+
+@app.post("/api/projects/delete")
+def api_delete_project(req: DeleteProjectRequest):
+    """Take a project off the list and, only if asked, delete what the app made in its folder."""
+    if not req.path.strip():
+        raise HTTPException(status_code=400, detail="No project was given.")
+    if runner.is_running() and norm_path_key(runner.state["output_dir"]) == norm_path_key(req.path):
+        raise HTTPException(status_code=409, detail="This project is being worked on. Stop the run first.")
+    folder_gone = False
+    if req.delete_files:
+        try:
+            folder_gone = delete_project_files(req.path)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        except OSError as exc:
+            raise HTTPException(
+                status_code=409,
+                detail=f"Not everything could be deleted: {exc.filename or exc}. Close any program that has it open, then delete the project again.",
+            )
+    forget_project(req.path)
+    return {"ok": True, "folder_gone": folder_gone}
 
 
 @app.post("/api/project/load")

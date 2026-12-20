@@ -2,9 +2,9 @@ import React from "react";
 import { fmtTime } from "../api";
 
 const KINDS = {
-  fast: ["#1f8f2c", "Matched point"],
-  bisect: ["#f36a1d", "Around an edit"],
-  blind: ["#7a3fd0", "Blind match"],
+  fast: ["var(--green)", "Matched point"],
+  bisect: ["var(--orange)", "Around an edit"],
+  blind: ["var(--violet)", "Blind match"],
 };
 
 /** HR minus LR offset across the LR timeline. Dots are matched points and can be clicked. */
@@ -32,21 +32,21 @@ export default function SyncTimeline({ timeMap, duration, selectedTime, onSelect
           const v = minY + (i / 4) * (maxY - minY);
           return (
             <g key={i}>
-              <line x1={L} x2={W - R} y1={y(v)} y2={y(v)} stroke="#e4e4e1" />
-              <text x={L - 10} y={y(v) + 4} textAnchor="end" fill="#6d5862" fontSize="12" className="num">{`${v >= 0 ? "+" : "−"}${Math.abs(v).toFixed(1)}s`}</text>
+              <line x1={L} x2={W - R} y1={y(v)} y2={y(v)} stroke="var(--line)" />
+              <text x={L - 10} y={y(v) + 4} textAnchor="end" fill="var(--ink-2)" fontSize="12" className="num">{`${v >= 0 ? "+" : "−"}${Math.abs(v).toFixed(1)}s`}</text>
             </g>
           );
         })}
         {Array.from({ length: 7 }, (_, i) => (
-          <text key={i} x={x((i / 6) * maxT)} y={H - 6} textAnchor={i === 6 ? "end" : "middle"} fill="#6d5862" fontSize="12" className="num">{fmtTime((i / 6) * maxT)}</text>
+          <text key={i} x={x((i / 6) * maxT)} y={H - 6} textAnchor={i === 6 ? "end" : "middle"} fill="var(--ink-2)" fontSize="12" className="num">{fmtTime((i / 6) * maxT)}</text>
         ))}
         {segments.map((s, i) => (
           <g key={i}>
-            {i > 0 && <line x1={x(s.lr_start)} x2={x(s.lr_start)} y1={T} y2={H - B} stroke="#f36a1d" strokeDasharray="3 5" />}
-            <line x1={x(s.lr_start)} x2={x(s.lr_end)} y1={y((s.a - 1) * s.lr_start + s.b)} y2={y((s.a - 1) * s.lr_end + s.b)} stroke="#2a0a18" strokeWidth="2" strokeLinecap="round" />
+            {i > 0 && <line x1={x(s.lr_start)} x2={x(s.lr_start)} y1={T} y2={H - B} stroke="var(--orange)" strokeDasharray="3 5" />}
+            <line x1={x(s.lr_start)} x2={x(s.lr_end)} y1={y((s.a - 1) * s.lr_start + s.b)} y2={y((s.a - 1) * s.lr_end + s.b)} stroke="var(--ink)" strokeWidth="2" strokeLinecap="round" />
           </g>
         ))}
-        {selectedTime != null && <line x1={x(selectedTime)} x2={x(selectedTime)} y1={T} y2={H - B} stroke="#e0176b" strokeWidth="1.5" />}
+        {selectedTime != null && <line x1={x(selectedTime)} x2={x(selectedTime)} y1={T} y2={H - B} stroke="var(--accent)" strokeWidth="1.5" />}
         {anchors.map((a, i) => (
           <circle
             key={i}
@@ -54,7 +54,7 @@ export default function SyncTimeline({ timeMap, duration, selectedTime, onSelect
             cy={y(a.offset)}
             r={selectedTime != null && Math.abs(selectedTime - a.t_lr) < 1 ? 7.5 : 5}
             fill={(KINDS[a.method] || KINDS.fast)[0]}
-            stroke="#fff"
+            stroke="var(--surface)"
             strokeWidth="2"
             style={{ cursor: "pointer" }}
             onClick={() => onSelectTime(a.t_lr)}

@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from "react";
-import { ChevronDown, RefreshCw } from "lucide-react";
+import { ChevronDown, RefreshCw, Square } from "lucide-react";
 import { apiJson, fmtTime, fmtTimeMs, syncPreviewUrl } from "../api";
 import { syncStatus } from "../status";
 import { Check } from "./fields";
@@ -8,7 +8,7 @@ import WipeCompare from "./WipeCompare";
 
 const size = (c) => `${c.right - c.left}×${c.bottom - c.top}`;
 
-export default function SyncView({ config, syncMap, saves, job, selectedId, setSelectedId, onSync, onGo }) {
+export default function SyncView({ config, syncMap, saves, job, selectedId, setSelectedId, onSync, onCancel, onGo }) {
   const queue = config.pairs.filter((p) => p.enabled);
   const active = config.pairs.find((p) => p.id === selectedId) || queue[0] || config.pairs[0];
   const data = active ? syncMap[active.id] : null;
@@ -95,9 +95,11 @@ export default function SyncView({ config, syncMap, saves, job, selectedId, setS
             })}
             {!queue.length && <p className="dim" style={{ padding: 12 }}>No videos are ticked on the Videos page.</p>}
           </div>
-          <button className="btn primary" style={{ width: "100%", marginTop: 14 }} disabled={job.busy || !chosen.length} onClick={() => onSync(chosen.map((p) => p.id))}>
+          {job.running && job.job_type === "sync" ? (
+            <button className="btn" style={{ width: "100%", marginTop: 14 }} onClick={onCancel}><Square size={14} fill="currentColor" /> Stop syncing, {Math.round(job.progress * 100)}%</button>
+          ) : <button className="btn primary" style={{ width: "100%", marginTop: 14 }} disabled={job.busy || !chosen.length} onClick={() => onSync(chosen.map((p) => p.id))}>
             <RefreshCw size={16} /> {chosen.length === queue.length ? "Sync all" : "Sync selected"} ({chosen.length})
-          </button>
+          </button>}
         </section>
 
         <div className="stack" style={{ minWidth: 0, gap: 16 }}>
@@ -166,6 +168,7 @@ export default function SyncView({ config, syncMap, saves, job, selectedId, setS
               <dl className="facts num" style={{ marginTop: 16 }}>
                 <dt>Scale, HR to LR</dt><dd>{sol.spatial_scale_x ? `${sol.spatial_scale_x.toFixed(4)} wide, ${sol.spatial_scale_y.toFixed(4)} high` : "Not solved"}</dd>
                 <dt>Picture overlap</dt><dd>{Math.round((sol.spatial_overlap || 0) * 100)}% from {(sol.spatial_inliers || 0).toLocaleString()} matches</dd>
+                <dt>Stretch in LR</dt><dd>{!data.distortion ? "Checked when the queue runs" : data.distortion.grid ? `Up to ${data.distortion.grid.largest_px.toFixed(1)} pixels, the same in every frame. ${config.align.correct_distortion ? "HR follows it." : "Not corrected, it's off in Settings."}` : "None"}</dd>
                 <dt>Picture inside borders</dt><dd>LR {sol.lr_border_crop ? size(sol.lr_border_crop) : "full frame"}, HR {sol.hr_border_crop ? size(sol.hr_border_crop) : "full frame"}</dd>
                 <dt>Field-of-view crop</dt><dd>{sol.hr_fov_crop || sol.lr_fov_crop ? [sol.lr_fov_crop && `LR ${size(sol.lr_fov_crop)}`, sol.hr_fov_crop && `HR ${size(sol.hr_fov_crop)}`].filter(Boolean).join(", ") : "None needed"}</dd>
                 {segs.map((s, i) => {

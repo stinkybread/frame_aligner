@@ -14,6 +14,7 @@ First-principles, zero-external-tool video-to-dataset alignment, quality control
   - Sliding-window HR RAM buffer with coarse NCC + fine 95th-percentile local-block disambiguation (fixes anime mouth-flap & cel-hold ambiguity) + **Live 3-Frame Temporal Blend Gate**.
 - **Ground-Up Sub-Pixel Aligner**:
   - Multi-feature SIFT/ORB + 2D RANSAC → gradient-domain sub-pixel ECC → optional **DIS Optical Flow** (zero weights) or **GPU RAFT** (aspect-ratio-preserving, auto step-down).
+  - Measures a stretch that an analog capture has in every LR frame, and bends HR to follow it in the same resampling step.
   - Mode 0 default warps only HR onto `scale × LR` so LR degradations stay 100% untouched.
   - Exact $O(H \cdot W)$ maximal inscribed valid-rectangle crop + built-in warp QC.
 - **Unified QC, Color Alignment & Curation**:

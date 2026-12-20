@@ -1,12 +1,12 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { ArchiveRestore, ChevronDown, ChevronLeft, ChevronRight, ShieldAlert } from "lucide-react";
+import { ArchiveRestore, ChevronDown, ChevronLeft, ChevronRight, ShieldAlert, Square } from "lucide-react";
 import { alignedPreviewUrl, apiJson, fmtTimeMs } from "../api";
 import { Field, Segmented, Select } from "./fields";
 import WipeCompare from "./WipeCompare";
 
 const METHODS = [["coupled_regrade", "Tone curve + 3×3"], ["lab_meanstd", "Lab mean-std"], ["lab_pdf", "Lab PDF"], ["histogram", "RGB histogram"], ["reinhard", "Reinhard"]];
 const STRIP = 11;
-const REASONS = { different_content: "LR and HR show different things" };
+const REASONS = { different_content: "LR and HR show different things", misplaced: "Part of the picture doesn't line up" };
 
 /** Frames whose LR-to-HR offset differs from the frames around them: a repeated drawing, or a real edit. */
 function oddTiming(records) {
@@ -49,7 +49,7 @@ export default function ReviewView({ config, setConfig, target, setTarget, versi
   const shown = useMemo(() => {
     let list = (records || []).filter((r) => r.status !== "align_failed");
     if (filter === "ghost") list = list.filter((r) => (r.qc?.ghost_score || 0) >= 0.12);
-    else if (filter === "different") list = list.filter((r) => r.qc?.different_content);
+    else if (filter === "different") list = list.filter((r) => r.qc?.different_content || r.qc?.misplaced);
     else if (filter === "odd") list = list.filter((r) => odd.has(r.filename));
     else if (filter !== "all") list = list.filter((r) => r.status === filter);
     if (sort === "match") list = [...list].sort((a, b) => (a.align?.ncc_after || 0) - (b.align?.ncc_after || 0));
@@ -63,8 +63,8 @@ export default function ReviewView({ config, setConfig, target, setTarget, versi
 
   const all = (records || []).filter((r) => r.status !== "align_failed");
   const count = (s) => all.filter((r) => r.status === s).length;
-  const different = all.filter((r) => r.qc?.different_content).length;
-  const unchecked = config.qc.enable_content_check && all.some((r) => r.status === "kept" && !r.qc?.content_score);
+  const different = all.filter((r) => r.qc?.different_content || r.qc?.misplaced).length;
+  const unchecked = all.some((r) => r.status === "kept" && (!r.qc?.content_score || r.qc?.misplaced_pct == null));
   const checking = job.running && job.job_type === "recheck";
 
   // Several moves can be under way at once, so each one changes the newest list, not the one it started from
@@ -172,14 +172,14 @@ export default function ReviewView({ config, setConfig, target, setTarget, versi
             label="Show"
             value={filter}
             onChange={(f) => { setFilter(f); setTest(null); }}
-            options={[["all", `All ${all.length}`], ["kept", `Kept ${count("kept")}`], ["quarantined", `Quarantined ${count("quarantined")}`], ["ghost", "Ghosting"], ...(different ? [["different", `Different picture ${different}`]] : []), ...(odd.size ? [["odd", `Odd timing ${odd.size}`]] : [])]}
+            options={[["all", `All ${all.length}`], ["kept", `Kept ${count("kept")}`], ["quarantined", `Quarantined ${count("quarantined")}`], ["ghost", "Ghosting"], ...(different ? [["different", `Doesn't match ${different}`]] : []), ...(odd.size ? [["odd", `Odd timing ${odd.size}`]] : [])]}
           />
         </div>
         <div className="row wrap">
           {checking ? (
-            <button className="btn" onClick={onCancel}>Checking {Math.round(job.progress * 100)}%, stop</button>
+            <button className="btn" onClick={onCancel}><Square size={13} fill="currentColor" /> Stop checking, {Math.round(job.progress * 100)}%</button>
           ) : unchecked && (
-            <button className="btn" disabled={job.busy} title="Looks for credits in another font, missing objects and changed poses in every video, and quarantines those frames" onClick={onRecheck}>Find LR/HR differences</button>
+            <button className="btn" disabled={job.busy} title="Checks every video for parts that don't line up, credits in another font, missing objects and changed poses, and quarantines those frames" onClick={onRecheck}>Find LR/HR differences</button>
           )}
           {count("quarantined") > 0 && <button className="btn" onClick={restoreAll}>Restore all quarantined</button>}
           <Select aria-label="Sort" style={{ width: "auto" }} value={sort} onChange={setSort} options={[["time", "In time order"], ["match", "Weakest alignment first"], ["ghost", "Strongest ghosting first"]]} />

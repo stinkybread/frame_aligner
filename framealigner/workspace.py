@@ -192,6 +192,11 @@ class ProjectWorkspace:
         write_json(self.sync_file(pair.id), payload)
         return payload
 
+    def save_distortion(self, pair: VideoPairSpec, sync_data: dict, distortion: dict) -> None:
+        """Keep what was measured with the sync it belongs to. A new sync starts without it."""
+        sync_data["distortion"] = distortion
+        write_json(self.sync_file(pair.id), sync_data)
+
     @staticmethod
     def _read_sync(path: Path) -> Optional[dict]:
         try:
@@ -383,6 +388,8 @@ def register_recent_project(project_dir: str | Path, base_dir: Optional[str | Pa
     p_str = str(Path(project_dir).resolve())
     recent = [r for r in reg.get("recent", []) if norm_path_key(r) != norm_path_key(p_str)]
     new = {**reg, "recent": [p_str, *recent][:20]}
+    if "hidden" in reg:
+        new["hidden"] = [h for h in reg["hidden"] if h != norm_path_key(p_str)]
     if base_dir is not None:
         new["base_dir"] = str(Path(base_dir).resolve())
     if new != reg:
@@ -419,6 +426,78 @@ def _describe_project(root: Path) -> dict:
     }
 
 
+def forget_project(project_dir: str | Path) -> None:
+    """Take a project off the list. Opening it again brings it back."""
+    reg, key = _load_registry(), norm_path_key(project_dir)
+    write_json(_REGISTRY_FILE, {
+        **reg,
+        "recent": [r for r in reg.get("recent", []) if norm_path_key(r) != key],
+        # Projects are also found by looking in the projects folder, so leaving the list isn't enough
+        "hidden": [*(h for h in reg.get("hidden", []) if h != key), key],
+    })
+
+
+# Everything the app itself puts in a project folder, project.json last: if something can't be
+# deleted, the project is still there to try again
+_PROJECT_ITEMS = (
+    ("frames", re.compile(r"pairs")),
+    ("dataset", re.compile(r"EXPORT_DATASET(_\d+)?")),
+    ("settings", re.compile(r"_sync|_cache")),
+    ("settings", re.compile(r"project\.json(\.bak)?")),
+)
+
+
+def project_items(root: str | Path) -> List[tuple[str, Path]]:
+    """What deleting a project's files would delete: (kind, path), in order."""
+    root = Path(root)
+    entries = sorted(root.iterdir(), key=lambda p: natural_sort_key(p.name), reverse=True) if root.is_dir() else []
+    return [(kind, p) for kind, pattern in _PROJECT_ITEMS for p in entries if pattern.fullmatch(p.name) and not _is_link(p)]
+
+
+def _is_link(p: Path) -> bool:
+    return p.is_symlink() or bool(getattr(p, "is_junction", lambda: False)())
+
+
+def describe_project_files(root: str | Path) -> dict:
+    """Count of files and bytes per kind, and the names of anything in the folder that isn't the app's."""
+    kinds = {k: {"files": 0, "bytes": 0} for k, _ in _PROJECT_ITEMS}
+    items = project_items(root)
+    for kind, p in items:
+        for f in p.rglob("*") if p.is_dir() else [p]:
+            if f.is_file():
+                kinds[kind]["files"] += 1
+                kinds[kind]["bytes"] += f.stat().st_size
+    ours = {p.name for _, p in items}
+    return {"kinds": kinds, "other": sorted(p.name for p in Path(root).iterdir() if p.name not in ours)}
+
+
+def delete_project_files(root: str | Path) -> bool:
+    """
+    Permanently delete what the app made in this project. Videos and any other file stay.
+    Returns True if the folder itself is gone too, which only happens when nothing else was in it.
+    """
+    root = Path(root)
+    ws = ProjectWorkspace(root)
+    if not ws.exists():
+        raise ValueError(f"There is no FrameAligner project in {root}.")
+    items = project_items(root)
+    try:
+        videos = [Path(v).resolve() for p in ws.load_config().pairs for v in (p.lr_path, p.hr_path) if v]
+    except ProjectFileError:
+        videos = []
+    for _, item in items:
+        inside = next((v for v in videos if v.is_relative_to(item.resolve())), None)
+        if inside:
+            raise ValueError(f"One of the project's videos is inside {item}: {inside.name}. Move it out first.")
+    for _, item in items:
+        shutil.rmtree(item) if item.is_dir() else item.unlink()
+    try:
+        root.rmdir()
+        return True
+    except OSError:
+        return False
+
+
 def list_known_projects() -> dict:
     """Recent projects plus any found directly inside the projects folder. Damaged ones are listed with the reason."""
     reg = _load_registry()
@@ -431,8 +510,11 @@ def list_known_projects() -> dict:
             continue
 
     found: Dict[str, dict] = {}
+    hidden = set(reg.get("hidden", []))
     for p in candidates:
         key = norm_path_key(p)
+        if key in hidden:
+            continue
         try:
             if key not in found and ProjectWorkspace(p).exists():
                 found[key] = _describe_project(p)

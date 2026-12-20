@@ -1,9 +1,9 @@
 import React, { useEffect, useState } from "react";
-import { FolderOpen } from "lucide-react";
+import { FolderOpen, Trash2 } from "lucide-react";
 import { apiJson, browseNative, joinPath, plural, samePath } from "../api";
 import { Field, Select } from "./fields";
 
-export default function HomeView({ currentDir, presets, jobDir, onOpened, onContinue, notify }) {
+export default function HomeView({ currentDir, presets, jobDir, onOpened, onContinue, onDelete, notify }) {
   const [projects, setProjects] = useState(null);
   const [baseDir, setBaseDir] = useState("");
   const [name, setName] = useState("");
@@ -53,7 +53,7 @@ export default function HomeView({ currentDir, presets, jobDir, onOpened, onCont
         <form className="glow pink stack" onSubmit={create} style={{ padding: 28 }}>
           <div>
             <h1 className="title" style={{ fontSize: 34, fontWeight: 300, letterSpacing: "-0.035em" }}>New project</h1>
-            <p style={{ color: "#5c2540", marginTop: 6 }}>One per movie or show.</p>
+            <p className="on-pink" style={{ marginTop: 6 }}>One per movie or show.</p>
           </div>
           <Field label="Name">
             <input className="input" autoFocus placeholder="Movie or show" value={name} onChange={(e) => setName(e.target.value)} />
@@ -69,7 +69,7 @@ export default function HomeView({ currentDir, presets, jobDir, onOpened, onCont
                 <FolderOpen size={17} />
               </button>
             </div>
-            {folder && baseDir && <span className="path" style={{ color: "#5c2540" }}>{joinPath(baseDir, folder)}</span>}
+            {folder && baseDir && <span className="path on-pink">{joinPath(baseDir, folder)}</span>}
           </div>
           <button className="btn primary" disabled={busy || !folder || !baseDir.trim()}>Create project</button>
         </form>
@@ -90,7 +90,8 @@ export default function HomeView({ currentDir, presets, jobDir, onOpened, onCont
               {projects.map((p) => {
                 const isOpen = samePath(p.path, currentDir);
                 return (
-                  <button key={p.path} disabled={busy} className={isOpen ? "current" : ""} title={p.path} onClick={() => open(p.path)}>
+                  <div key={p.path} className="proj-card">
+                  <button disabled={busy} className={`proj-open ${isOpen ? "current" : ""}`} title={p.path} onClick={() => open(p.path)}>
                     <h3>{p.name}</h3>
                     {p.error ? (
                       <span className="small" style={{ color: "var(--red-ink)", overflowWrap: "anywhere" }}>{p.error}</span>
@@ -102,10 +103,12 @@ export default function HomeView({ currentDir, presets, jobDir, onOpened, onCont
                     <span className="row wrap" style={{ gap: 6, marginTop: "auto", paddingTop: 12 }}>
                       {samePath(p.path, jobDir) && <span className="tag warn">Running</span>}
                       {isOpen && <span className="tag">Open now</span>}
-                      {!p.error && <span className="tag" style={{ background: "#fff" }}>{plural(p.pair_count, "video")}</span>}
+                      {!p.error && <span className="tag" style={{ background: "var(--surface)" }}>{plural(p.pair_count, "video")}</span>}
                       {p.kept_count > 0 && <span className="tag ok">{plural(p.kept_count, "frame")} kept</span>}
                     </span>
                   </button>
+                  <button className="btn bare sm icon" disabled={busy || samePath(p.path, jobDir)} aria-label={`Delete ${p.name}`} title={samePath(p.path, jobDir) ? "Can't be deleted while it runs" : "Delete project"} onClick={() => onDelete(p)}><Trash2 size={15} /></button>
+                  </div>
                 );
               })}
             </div>

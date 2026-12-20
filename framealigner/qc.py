@@ -25,6 +25,7 @@ import cv2
 import numpy as np
 
 from .config import QCConfig
+from .distortion import local_shifts
 
 
 @dataclass
@@ -42,6 +43,8 @@ class QCResult:
     misaligned_pct: float = 0.0
     different_content: bool = False  # the two releases don't show the same thing
     content_score: Optional[dict] = None  # None = not checked
+    misplaced: bool = False          # part of the picture doesn't line up
+    misplaced_pct: Optional[float] = None  # None = not checked
     artifact_flags: List[str] = field(default_factory=list)
     reasons: List[str] = field(default_factory=list)
 
@@ -60,9 +63,18 @@ class QCResult:
             "misaligned_pct": round(self.misaligned_pct, 2),
             "different_content": self.different_content,
             "content_score": self.content_score,
+            "misplaced": self.misplaced,
+            "misplaced_pct": self.misplaced_pct,
             "artifact_flags": self.artifact_flags,
             "reasons": self.reasons,
         }
+
+
+# Real pairs that line up have hardly any windows off: at most 3 percent on 208 Sherlock Hound pairs.
+# Angel Cop pairs with a stretched side that still passed every other check had up to 14.
+MISPLACED_PX = 1.5
+MISPLACED_GAIN = 0.1
+MISPLACED_PCT = 5.0
 
 
 # ============================================================================
@@ -121,6 +133,22 @@ def check_alignment_artifacts(
 # ============================================================================
 # DIFFERENT CONTENT: SAME SHOT, BUT NOT THE SAME PICTURE
 # ============================================================================
+
+def check_lines_up(lr_img: np.ndarray, hr_img: np.ndarray) -> Tuple[bool, float]:
+    """
+    Is any part of an aligned pair shifted? Measures many small windows on their own, because a
+    stretched side hardly lowers the score of the whole frame.
+
+    Returns (misplaced, percent of windows more than 1.5 LR pixels off).
+    """
+    h, w = lr_img.shape[:2]
+    lr, hr = (cv2.cvtColor(i, cv2.COLOR_BGR2GRAY).astype(np.float32) for i in (lr_img, cv2.resize(hr_img, (w, h), interpolation=cv2.INTER_AREA)))
+    s = local_shifts(lr, hr)
+    # Blurry parts fit about as well anywhere nearby, so the other place has to fit clearly better
+    off = int(np.sum((np.hypot(s[:, 2], s[:, 3]) > MISPLACED_PX) & (s[:, 4] > MISPLACED_GAIN)))
+    pct = 100.0 * off / max(1, len(s))
+    return off >= 12 and pct >= MISPLACED_PCT, round(pct, 1)
+
 
 def check_same_content(lr_img: np.ndarray, hr_img: np.ndarray) -> Tuple[bool, dict]:
     """
@@ -317,8 +345,14 @@ def _shifted_ghost_blocks(lr: np.ndarray, hk: np.ndarray, cfg: QCConfig):
     return blocks
 
 
-def _cluster_ghost_blocks(blocks: list, cluster_tol: int = 2) -> list:
-    good = [b for b in blocks if b["F"] >= 0.40 and 0.05 <= b["alpha"] <= 0.70 and b["Fopp"] < 0.7 * b["F"]]
+def _cluster_ghost_blocks(blocks: list, max_shift: int, cluster_tol: int = 2) -> list:
+    # A best shift on the rim of the search is no match at all: it's what soft shading and colour
+    # differences give, and it used to set aside clean frames
+    good = [
+        b for b in blocks
+        if b["F"] >= 0.40 and 0.05 <= b["alpha"] <= 0.70 and b["Fopp"] < 0.7 * b["F"]
+        and max(abs(b["dy"]), abs(b["dx"])) < max_shift - 1
+    ]
     clusters = []
     for b in sorted(good, key=lambda x: -x["F"]):
         for c in clusters:
@@ -422,7 +456,15 @@ def evaluate_pair_qc(
             res.quarantine = True
             res.reasons.append("different_content")
 
-    # 3. Unified ghost / blend detection
+    # 3. Does every part line up?
+    if cfg.enable_lineup_check:
+        res.misplaced, res.misplaced_pct = check_lines_up(lr_img, hr_img)
+        if res.misplaced:
+            res.passed = False
+            res.quarantine = True
+            res.reasons.append("misplaced")
+
+    # 4. Unified ghost / blend detection
     if cfg.enable_ghost_check:
         lr_y, hr_y = _prep_ghost_luma(lr_img, hr_img, cfg.ghost_blur_sigma)
         hk = _fit_hr_to_lr_kernel(lr_y, hr_y, r=1)
@@ -434,7 +476,7 @@ def evaluate_pair_qc(
 
         if blocks:
             nb = len(blocks)
-            clusters = [c for c in _cluster_ghost_blocks(blocks) if c["n"] >= cfg.ghost_min_blocks]
+            clusters = [c for c in _cluster_ghost_blocks(blocks, cfg.ghost_max_shift) if c["n"] >= cfg.ghost_min_blocks]
             mis = sum(1 for b in blocks if b["F"] >= 0.40 and b["alpha"] > 0.70)
             res.misaligned_pct = 100.0 * mis / max(1, nb)
             if clusters:

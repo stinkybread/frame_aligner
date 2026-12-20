@@ -1,11 +1,11 @@
 import React from "react";
-import { Download, FolderOpen } from "lucide-react";
+import { Download, FolderOpen, Square } from "lucide-react";
 import { browseNative, joinPath, openFolder, plural, samePath } from "../api";
 import { patchSection } from "../settings";
 import { Field, Select } from "./fields";
 import OutputOptions from "./OutputOptions";
 
-export default function ExportView({ config, setConfig, summary, job, lastExport, onExport, onGo, notify }) {
+export default function ExportView({ config, setConfig, summary, job, lastExport, onExport, onCancel, onGo, notify }) {
   // Saved with the project, because the queue exports here too. Empty means the usual folder in the project.
   const usual = joinPath(config.output_dir, "EXPORT_DATASET");
   const dir = config.export_dir || usual;
@@ -64,9 +64,11 @@ export default function ExportView({ config, setConfig, summary, job, lastExport
                 {exporting ? job.message : !frames ? "Nothing aligned yet. Choose what you want here, then run the queue: it exports when it’s done." : keep < frames ? `The best of ${frames.toLocaleString()} kept frames from ${plural(ready.length, "video")}` : `Every kept frame from ${plural(ready.length, "video")}`}
               </p>
             </div>
-            {frames || exporting ? (
+            {exporting ? (
+              <button className="btn on-color" style={{ alignSelf: "flex-start" }} onClick={onCancel}><Square size={14} fill="currentColor" /> {job.job_type === "export" ? "Stop exporting" : "Stop this run"}</button>
+            ) : frames ? (
               <button className="btn on-color" style={{ alignSelf: "flex-start" }} disabled={job.busy} onClick={() => onExport(dir.trim())}>
-                <Download size={16} /> {exporting ? "Exporting" : "Export dataset"}
+                <Download size={16} /> Export dataset
               </button>
             ) : (
               <button className="btn on-color" style={{ alignSelf: "flex-start" }} onClick={() => onGo("run")}>Go to the queue</button>

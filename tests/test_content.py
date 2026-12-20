@@ -7,7 +7,7 @@ from conftest import add_frames, picture
 from test_synthetic import _make_rich_cel_frame
 from test_video import job
 
-from framealigner.qc import check_same_content
+from framealigner.qc import _cluster_ghost_blocks, check_same_content
 from framealigner.utils import imwrite_image, write_json
 
 
@@ -82,10 +82,19 @@ def test_checking_frames_that_are_already_aligned(make_project, client):
     res = job(client, "/api/jobs/recheck", cfg)["result"]
     assert [(p["checked"], p["flagged"]) for p in res["pairs"]] == [(6, 1), (3, 0)]
     moved = [r for r in ws.load_records("ep1") if r["status"] == "quarantined"]
-    assert [r["filename"] for r in moved] == ["ep1_00005.png"] and moved[0]["qc"]["reasons"] == ["different_content"]
+    assert [r["filename"] for r in moved] == ["ep1_00005.png"] and moved[0]["qc"]["reasons"][0] == "different_content"
     assert (ws.quarantine_dir("ep1") / "HR" / "ep1_00005.png").is_file()
 
     # Restored by hand: your decision stands
     ws.set_quarantined("ep1", ["ep1_00005.png"], False)
     again = job(client, "/api/jobs/recheck", cfg)["result"]
     assert [p["checked"] for p in again["pairs"]] == [0, 0] and len(ws.kept_records("ep1")) == 6
+
+
+def test_a_shift_on_the_rim_of_the_search_is_no_ghost():
+    """It means nothing matched. Soft shading gives this, and it used to set aside clean frames."""
+    def blocks(dy, dx):
+        return [dict(F=0.6, Fopp=0.0, alpha=0.3, dy=dy, dx=dx) for _ in range(4)]
+    for dy, dx in ((24, 24), (-23, 24), (3, -24)):
+        assert _cluster_ghost_blocks(blocks(dy, dx), 24) == []
+    assert _cluster_ghost_blocks(blocks(0, 9), 24)[0]["n"] == 4

@@ -15,12 +15,13 @@ from typing import Callable, List, Optional
 import cv2
 import numpy as np
 
-from .aligner import align_pair
+from .aligner import align_pair, fit_whole_frame
 from .color import apply_color_variant
 from .config import PipelineConfig, VideoPairSpec
 from .curation import ExportResult, ExportSource, export_dataset
-from .qc import check_same_content, evaluate_pair_qc
-from .sampler import match_lr_in_hr_window, stream_matched_pairs
+from .distortion import Distortion, measure
+from .qc import check_lines_up, check_same_content, evaluate_pair_qc
+from .sampler import match_lr_in_hr_window, spread_pairs, stream_matched_pairs
 from .sync import SyncSolution, analyze_sync
 from .utils import JobCancelled, encode_jpeg_bytes, imread_bgr, imwrite_image
 from .video import SlidingVideoReader, VideoInfo, build_transform, grab_frame_at, probe_video
@@ -77,6 +78,51 @@ def _transforms(sync_data: dict, cfg: PipelineConfig):
     return sol, lr_info, hr_info, lr_tf, hr_tf
 
 
+MEASURE_SHARE = 0.08  # of one video's progress
+
+
+def distortion_for_pair(
+    ws: ProjectWorkspace,
+    pair: VideoPairSpec,
+    cfg: PipelineConfig,
+    sync_data: dict,
+    cancel_check: Optional[Callable[[], bool]] = None,
+    emit: Optional[Callable[[dict], None]] = None,
+) -> Optional[Distortion]:
+    """
+    What this LR transfer does to every frame, or None if nothing worth correcting.
+    Measured the first time it's needed, then kept with the sync.
+    """
+    if not cfg.align.correct_distortion:
+        return None
+    known = sync_data.get("distortion")
+    if known is None:
+        def _pcb(frac: float):
+            if emit:
+                emit({"type": "progress", "pair_id": pair.id, "stage": "measure", "message": f"{pair.name}: checking LR for a stretch", "progress": round(frac * MEASURE_SHARE, 3)})
+
+        sol, lr_info, hr_info, lr_tf, hr_tf = _transforms(sync_data, cfg)
+        try:
+            found, info = measure(
+                spread_pairs(
+                    lr_info, hr_info, lr_tf, hr_tf, sol.time_map, cfg.sampling,
+                    lr_start=pair.lr_start, lr_end=pair.lr_end, cancel_check=cancel_check, progress_cb=_pcb,
+                ),
+                fit_whole_frame,
+            )
+        except Exception as exc:  # worth a try, not worth losing the video over
+            if emit:
+                emit({"type": "log", "level": "error", "message": f"{pair.name}: could not check LR for a stretch, so none is corrected ({exc})"})
+            return None
+        if cancel_check and cancel_check():
+            raise JobCancelled()
+        known = {"checked": info, "grid": found.to_dict() if found else None}
+        ws.save_distortion(pair, sync_data, known)
+        if emit and found:
+            emit({"type": "log", "message": f"{pair.name}: LR is stretched by up to {found.largest:.1f} pixels in the same place in every frame. HR now follows it."})
+    return Distortion.from_dict(known.get("grid"))
+
+
 def run_align_for_pair(
     ws: ProjectWorkspace,
     pair: VideoPairSpec,
@@ -99,6 +145,9 @@ def run_align_for_pair(
     if not sol.ok:
         raise RuntimeError(f"Sync failed: {'; '.join(sol.messages)}")
 
+    # Measuring gets the first slice of the progress bar, and only if it has to be done
+    start = MEASURE_SHARE if cfg.align.correct_distortion and "distortion" not in sync_data else 0.0
+    distortion = distortion_for_pair(ws, pair, cfg, sync_data, cancel_check=cancel_check, emit=emit)
     counts = {"matched": 0, "aligned": 0, "align_failed": 0, "kept": 0, "quarantined": 0}
     last_stats: dict = {}
 
@@ -110,7 +159,7 @@ def run_align_for_pair(
                 "type": "progress",
                 "pair_id": pair.id,
                 "stage": "process",
-                "progress": round(frac, 3),
+                "progress": round(start + (1 - start) * frac, 3),
                 "message": f"{pair.name}: {counts['kept']} kept, {counts['quarantined']} quarantined, {st.live_blend_rejected} blend-gated",
                 "counts": dict(counts),
                 "sampling": last_stats,
@@ -129,7 +178,7 @@ def run_align_for_pair(
         ):
             if cancel_check and cancel_check():
                 break
-            rec = _process_frame(ws, pair, cfg, matched)
+            rec = _process_frame(ws, pair, cfg, matched, distortion)
             # Saved frame by frame: a crash loses nothing, and frames set aside meanwhile stay set aside
             ws.update_records(pair.name, lambda recs: recs.append(rec))
             counts["matched"] += 1
@@ -159,10 +208,10 @@ def run_align_for_pair(
     }
 
 
-def _process_frame(ws: ProjectWorkspace, pair: VideoPairSpec, cfg: PipelineConfig, matched) -> dict:
+def _process_frame(ws: ProjectWorkspace, pair: VideoPairSpec, cfg: PipelineConfig, matched, distortion: Optional[Distortion] = None) -> dict:
     """Align one matched pair, check it, save the images and return its record."""
     fname = f"{pair.name}_{matched.index:05d}.png"
-    al = align_pair(matched.lr_bgr, matched.hr_bgr, cfg.align)
+    al = align_pair(matched.lr_bgr, matched.hr_bgr, cfg.align, distortion)
     rec = {
         "filename": fname,
         "pair_name": pair.name,
@@ -202,10 +251,15 @@ def recheck_pair(
     progress_cb: Optional[Callable[[float], None]] = None,
 ) -> dict:
     """
-    Look for different content in kept frames that were aligned before that check existed.
-    A frame is only ever checked once, so one you restore by hand stays.
+    Look at kept frames that were aligned before these checks existed: do LR and HR show the same
+    thing, and does every part line up? A frame is only ever checked once, so one you restore by
+    hand stays.
     """
-    todo = [n for n, r in ws.kept_records(pair.name).items() if not (r.get("qc") or {}).get("content_score")]
+    def unchecked(r: dict) -> bool:
+        qc = r.get("qc") or {}
+        return not qc.get("content_score") or qc.get("misplaced_pct") is None
+
+    todo = [n for n, r in ws.kept_records(pair.name).items() if unchecked(r)]
     folder, found = ws.aligned_dir(pair.name), {}
 
     def save() -> None:
@@ -218,15 +272,15 @@ def recheck_pair(
         def note(recs):
             for r in recs:
                 if r.get("filename") in done:
-                    differs, score = done[r["filename"]]
-                    qc = dict(r.get("qc") or {})
-                    qc.update(content_score=score, different_content=differs)
-                    if differs:
-                        qc.update(passed=False, quarantine=True, reasons=[*qc.get("reasons", []), "different_content"])
+                    values, reasons = done[r["filename"]]
+                    qc = {**(r.get("qc") or {}), **values}
+                    if reasons:
+                        qc.update(passed=False, quarantine=True, reasons=[*qc.get("reasons", []), *reasons])
                     r["qc"] = qc
         ws.update_records(pair.name, note)
-        ws.set_quarantined(pair.name, [n for n, (differs, _) in done.items() if differs], True)
+        ws.set_quarantined(pair.name, [n for n, (_, reasons) in done.items() if reasons], True)
 
+    before = {r.get("filename"): r.get("qc") or {} for r in ws.load_records(pair.name)}
     checked = flagged = 0
     try:
         for i, name in enumerate(todo):
@@ -237,9 +291,15 @@ def recheck_pair(
             lr, hr = imread_bgr(folder / "LR" / name), imread_bgr(folder / "HR" / name)
             if lr is None or hr is None:
                 continue  # moved or set aside meanwhile
-            found[name] = check_same_content(lr, hr)
+            values, reasons = {}, []
+            if not before[name].get("content_score"):
+                values["different_content"], values["content_score"] = check_same_content(lr, hr)
+                reasons += ["different_content"] * values["different_content"]
+            values["misplaced"], values["misplaced_pct"] = check_lines_up(lr, hr)
+            reasons += ["misplaced"] * values["misplaced"]
+            found[name] = (values, reasons)
             checked += 1
-            flagged += found[name][0]
+            flagged += bool(reasons)
             if len(found) >= 50:
                 save()
     finally:
@@ -359,7 +419,8 @@ def get_sync_preview_bundle(
         match_meta["t_hr_matched"] = round(t_hr_used, 3)
 
     if apply_align:
-        al = align_pair(lf, hf, cfg.align)
+        grid = (sync_data.get("distortion") or {}).get("grid") if cfg.align.correct_distortion else None
+        al = align_pair(lf, hf, cfg.align, Distortion.from_dict(grid))
         if al.ok and al.lr_aligned is not None and al.hr_aligned is not None:
             lf, hf = al.lr_aligned, al.hr_aligned
             match_meta.update({

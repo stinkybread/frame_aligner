@@ -31,6 +31,7 @@ from .video import (
     VideoInfo,
     extract_luma_plane,
     frame_seconds,
+    grab_frame_at,
 )
 
 
@@ -327,6 +328,47 @@ class _ClockTracker:
 # ============================================================================
 # STREAMING SINGLE-PASS SAMPLER + MATCHER
 # ============================================================================
+
+def spread_pairs(
+    lr_info: VideoInfo,
+    hr_info: VideoInfo,
+    lr_transform: FrameTransform,
+    hr_transform: FrameTransform,
+    time_map: TimeMap,
+    cfg: SamplingConfig,
+    lr_start: Optional[float] = None,
+    lr_end: Optional[float] = None,
+    count: int = 48,
+    cancel_check: Optional[Callable[[], bool]] = None,
+    progress_cb: Optional[Callable[[float], None]] = None,
+) -> Iterator[Tuple[np.ndarray, np.ndarray]]:
+    """Up to `count` clear (LR, HR) pairs from all over the video, for measuring what its frames have in common."""
+    ls, le = lr_start or 0.0, lr_end if lr_end is not None else lr_info.duration
+    steps = np.arange(count) + 0.5
+    times = [ls + (le - ls) * s / count for s in (*steps, *(steps + 0.5)[:-1])]  # the second round fills in for misses
+    found = 0
+    with SlidingVideoReader(hr_info.path, hr_transform, max_buffer_sec=8.0) as reader:
+        for i, t in enumerate(times):
+            if found >= count or (cancel_check and cancel_check()):
+                return
+            if progress_cb:
+                progress_cb(max(found / count, i / len(times)))
+            t_lr, lr = grab_frame_at(lr_info.path, t, transform=lr_transform)
+            if lr is None or t_lr is None:
+                continue
+            luma = cv2.cvtColor(lr, cv2.COLOR_BGR2GRAY)
+            if is_low_info_luma(luma, cfg):
+                continue
+            t_hr = time_map.lr_to_hr(t_lr)
+            m = match_lr_in_hr_window(luma, t_hr, reader.get_window(t_hr, min(1.0, cfg.hr_window_sec)), cfg)
+            if m is None or m[1] < 0.85 or m[5]:
+                continue
+            hr = m[0].get_bgr()
+            if hr.shape[1] > 2.5 * lr.shape[1]:  # 4K tells no more than 2x does, and takes a lot of memory
+                hr = cv2.resize(hr, (2 * lr.shape[1], round(hr.shape[0] * 2 * lr.shape[1] / hr.shape[1])), interpolation=cv2.INTER_AREA)
+            found += 1
+            yield lr, hr
+
 
 def stream_matched_pairs(
     lr_info: VideoInfo,

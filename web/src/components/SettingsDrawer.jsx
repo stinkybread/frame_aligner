@@ -16,6 +16,8 @@ const GROUPS = [
     tog("sampling", "enable_live_blend_gate", "Blend gate", "Rejects field and telecine blends before alignment"),
     tog("qc", "enable_ghost_check", "Ghost quarantine", "Sets aside frames with ghosting; you can restore them"),
     tog("qc", "enable_content_check", "Different picture check", "Sets aside frames where LR and HR don't show the same thing, such as credits in another font"),
+    tog("align", "correct_distortion", "Follow a stretched LR", "Looks for a stretch that is the same in every LR frame, as tape and disc captures can have, and bends HR to match it"),
+    tog("qc", "enable_lineup_check", "Line-up check", "Sets aside frames where part of the picture doesn't line up"),
     tog("sync", "enable_mutual_fov", "Match field of view", "Handles 4:3 against 16:9, pan-and-scan and stretched pixels"),
   ]],
   ["Colour", [

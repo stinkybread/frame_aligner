@@ -2,7 +2,7 @@
 """
 Make a zip that runs FrameAligner on someone else's Windows PC.
 
-    python tools/make_package.py            ->  packages/FrameAligner-1.0.0-windows.zip
+    python tools/make_package.py            ->  packages/FrameAligner-<version>-windows.zip
 
 It holds the app, a starter, and uv.exe, which fetches a private Python and the exact
 library versions listed in tools/package/requirements.lock on the first start. It also

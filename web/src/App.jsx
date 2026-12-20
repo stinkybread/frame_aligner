@@ -3,6 +3,9 @@ import { ChevronDown, SlidersHorizontal } from "lucide-react";
 import { apiJson, leftOver, plural, samePath } from "./api";
 import { matchPreset } from "./settings";
 import { useMusic } from "./useMusic";
+import DeleteProject from "./components/DeleteProject";
+import MusicControl from "./components/MusicControl";
+import ThemePicker from "./components/ThemePicker";
 import Logo from "./components/Logo";
 import HomeView from "./components/HomeView";
 import VideosView from "./components/VideosView";
@@ -48,6 +51,8 @@ export default function App() {
   const [lastExport, setLastExport] = useState(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [toast, setToast] = useState(null);
+  const [deleting, setDeleting] = useState(null); // the project being asked about
+  const [listVersion, setListVersion] = useState(0);
 
   const page = useRef(null);
   const skipSave = useRef(true);
@@ -164,7 +169,7 @@ export default function App() {
 
     if (type === "recheck" && !cancelled && !failed.length) {
       const sum = (k) => result.pairs.reduce((n, p) => n + p[k], 0);
-      return notify(`Checked ${plural(sum("checked"), "frame")}. ${sum("flagged") ? `${plural(sum("flagged"), "frame")} ${sum("flagged") === 1 ? "differs between LR and HR and is" : "differ between LR and HR and are"} now quarantined.` : "All of them match."}`);
+      return notify(`Checked ${plural(sum("checked"), "frame")}. ${sum("flagged") ? `${plural(sum("flagged"), "frame")} ${sum("flagged") === 1 ? "differs or doesn't line up and is" : "differ or don't line up and are"} now quarantined.` : "All of them match."}`);
     }
     if (cancelled) return notify(type === "export" ? "Stopped. The unfinished export was removed." : "Stopped.");
     if (failed.length) return notify(`${plural(failed.length, "video")} failed and ${failed.length === 1 ? "was" : "were"} skipped: ${names}`, { error: true });
@@ -288,6 +293,17 @@ export default function App() {
     setSummary((prev) => ({ ...prev, [pairName]: { total: records.length, kept: n("kept"), quarantined: n("quarantined"), failed: n("align_failed") } }));
   };
 
+  const deleted = (project) => {
+    setDeleting(null);
+    setListVersion((n) => n + 1);
+    if (samePath(project.path, openDir.current)) {
+      unsaved.current = null; // nothing may write to it any more
+      skipSave.current = true;
+      setConfig(null);
+      go("home");
+    }
+  };
+
   const activePreset = useMemo(() => (config ? matchPreset(config, presets) : ""), [config, presets]);
   const home = view === "home" || !config;
   const shared = { config, setConfig, job, summary, notify, onGo: go, version };
@@ -318,6 +334,10 @@ export default function App() {
             <button className="btn" onClick={() => setSettingsOpen(true)}><SlidersHorizontal size={16} /> Settings</button>
           </>
         )}
+        <div className={`tools ${home ? "end" : ""}`}>
+          <MusicControl {...music} />
+          <ThemePicker />
+        </div>
       </header>
 
       <main className="page" ref={page}>
@@ -332,7 +352,7 @@ export default function App() {
           </div>
         )}
         {booting ? null : home ? (
-          <HomeView currentDir={config?.output_dir} presets={presets} jobDir={rawJob.running ? rawJob.output_dir : ""} onOpened={(d) => openProject(d)} onContinue={() => go("videos")} notify={notify} />
+          <HomeView key={listVersion} onDelete={setDeleting} currentDir={config?.output_dir} presets={presets} jobDir={rawJob.running ? rawJob.output_dir : ""} onOpened={(d) => openProject(d)} onContinue={() => go("videos")} notify={notify} />
         ) : view === "videos" ? (
           <VideosView
             {...shared}
@@ -348,13 +368,12 @@ export default function App() {
             onOpenSettings={() => setSettingsOpen(true)}
           />
         ) : view === "sync" ? (
-          <SyncView {...shared} syncMap={syncMap} saves={saves} selectedId={selectedId} setSelectedId={setSelectedId} onSync={sync} />
+          <SyncView {...shared} onCancel={cancel} syncMap={syncMap} saves={saves} selectedId={selectedId} setSelectedId={setSelectedId} onSync={sync} />
         ) : view === "run" ? (
           <RunView
             {...shared}
             frames={frames}
             logs={logs}
-            music={music}
             onRunPipeline={() => run("/api/jobs/pipeline")}
             onAlignOnly={() => run("/api/jobs/run")}
             onCancel={cancel}
@@ -363,13 +382,15 @@ export default function App() {
         ) : view === "review" ? (
           <ReviewView {...shared} target={target} setTarget={setTarget} onCounts={onCounts} onRecheck={() => start("/api/jobs/recheck", { pair_ids: null })} onCancel={cancel} />
         ) : (
-          <ExportView {...shared} lastExport={lastExport} onExport={(dir) => start("/api/jobs/export", { export_dir: dir })} />
+          <ExportView {...shared} onCancel={cancel} lastExport={lastExport} onExport={(dir) => start("/api/jobs/export", { export_dir: dir })} />
         )}
       </main>
 
       {settingsOpen && config && (
         <SettingsDrawer config={config} setConfig={setConfig} presetLabel={presets[activePreset]?.label} raft={health ? health.raft : true} device={health ? (health.cuda ? "graphics card" : "processor") : ""} onClose={() => setSettingsOpen(false)} />
       )}
+
+      {deleting && <DeleteProject project={deleting} onClose={() => setDeleting(null)} onDeleted={deleted} notify={notify} />}
 
       {toast && (
         <div key={toast.key} className={`toast ${toast.error ? "error" : ""}`} role={toast.error ? "alert" : "status"}>

@@ -27,6 +27,7 @@ export function runMessage(job) {
   const step = (n) => (full ? `Step ${n} of 3: ` : "");
   const say = (n, text) => `${step(n)}${text}`.replace(/^./, (c) => c.toUpperCase());
   if (job.stage === "sync") return say(1, "matching the LR and HR timelines");
+  if (job.stage === "measure") return say(2, "checking whether LR is stretched anywhere");
   if (job.stage === "process") return say(2, "aligning frames and checking each one");
   if (job.stage === "export") return say(3, job.message.replace(/^Step 3\/3 - /, "").replace(/^./, (c) => c.toLowerCase()));
   return job.message;
