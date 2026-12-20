@@ -11,7 +11,7 @@ export default function ExportView({ config, setConfig, summary, job, lastExport
 
   const ready = config.pairs.filter((p) => p.enabled && summary[p.name]?.kept > 0);
   const frames = ready.reduce((n, p) => n + summary[p.name].kept, 0);
-  const keep = config.curation.enable_quality_ranking ? Math.max(1, Math.round(frames * config.curation.keep_fraction)) : frames;
+  const keep = config.curation.enable_quality_ranking ? Math.max(1, Math.ceil(frames * config.curation.keep_fraction - 1e-9)) : frames;
   const exporting = job.running && job.stage === "export";
   const failed = !job.running && job.job_type === "export" && job.error;
 
@@ -38,7 +38,7 @@ export default function ExportView({ config, setConfig, summary, job, lastExport
               <input id="dest" className="input grow" value={dir} onChange={(e) => setDir(e.target.value)} />
               <button className="btn icon" aria-label="Choose export folder" onClick={browse}><FolderOpen size={17} /></button>
             </div>
-            <span className="dim small">Files already in this folder stay there. Use an empty one for a clean set.</span>
+            <span className="dim small">If this folder already has files, the export goes into a new numbered one next to it.</span>
           </div>
           <Field label="File names">
             <Select
@@ -76,8 +76,11 @@ export default function ExportView({ config, setConfig, summary, job, lastExport
               <h2 className="title" style={{ marginBottom: 14 }}>Last export</h2>
               <dl className="facts num">
                 <dt>Pairs</dt><dd>{lastExport.kept_after_ranking.toLocaleString()} of {lastExport.total_source_pairs.toLocaleString()}</dd>
+                <dt>For training</dt><dd>{lastExport.train_pairs.toLocaleString()}</dd>
+                <dt>For validation</dt><dd>{lastExport.val_pairs.toLocaleString()}</dd>
                 <dt>Tiles</dt><dd>{lastExport.tiles_created.toLocaleString()}</dd>
-                <dt>Validation</dt><dd>{lastExport.val_pairs.toLocaleString()}</dd>
+                <dt>Scale</dt><dd>{lastExport.scale}×</dd>
+                {lastExport.skipped > 0 && <><dt>Skipped</dt><dd style={{ color: "var(--orange-ink)" }}>{plural(lastExport.skipped, "frame")} with sizes that don't match</dd></>}
                 <dt>Image sets</dt><dd>{lastExport.variants.join(", ")}</dd>
                 <dt>Folder</dt><dd>{lastExport.export_dir}</dd>
               </dl>

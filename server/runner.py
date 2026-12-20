@@ -14,6 +14,8 @@ from typing import Any, Callable, Deque, Dict, Optional, Set
 
 from fastapi import WebSocket
 
+from framealigner.utils import JobCancelled
+
 
 class JobRunner:
     """Manages one background pipeline/sync/export job and broadcasts live events."""
@@ -139,8 +141,12 @@ class JobRunner:
 
         def _worker():
             try:
-                result = target_fn(self._broadcast_sync, self.is_cancelled)
-                cancelled = self.is_cancelled()
+                # "stopped" means work was left undone. Pressing Stop as the last step finishes doesn't count.
+                try:
+                    result = target_fn(self._broadcast_sync, self.is_cancelled)
+                    cancelled = isinstance(result, dict) and bool(result.get("stopped"))
+                except JobCancelled:
+                    result, cancelled = None, True
                 with self._lock:
                     self.state["running"] = False
                     self.state["progress"] = 1.0 if not cancelled else self.state["progress"]

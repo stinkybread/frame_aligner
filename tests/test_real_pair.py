@@ -1,5 +1,10 @@
 r"""
-Real-world validation test on F:\Laserdisc Datasets (Akira LR/HR).
+Real-world validation on one of your own LR/HR pairs (Akira, if it's in F:\Laserdisc Datasets).
+
+    set FRAMEALIGNER_TEST_LR=F:\Show\LR\ep1.mkv
+    set FRAMEALIGNER_TEST_HR=F:\Show\HR\ep1.mkv
+    python -m pytest tests/test_real_pair.py -s
+
 Tests:
   1. In-process PyAV probing (metadata, interlacing, HDR)
   2. Full 2-hour piecewise temporal sync + discontinuity bisection + mutual-FOV solve
@@ -7,9 +12,12 @@ Tests:
   4. Ground-up sub-pixel alignment (DIS analytical & GPU RAFT)
 """
 
+import os
 import sys
 import time
 from pathlib import Path
+
+import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
@@ -19,14 +27,15 @@ from framealigner.sampler import stream_matched_pairs
 from framealigner.sync import analyze_sync
 from framealigner.video import build_transform, probe_video
 
-LR_PATH = Path(r"F:\Laserdisc Datasets\LR\akira.mkv")
-HR_PATH = Path(r"F:\Laserdisc Datasets\HR\akira.mkv")
+LR_PATH = Path(os.environ.get("FRAMEALIGNER_TEST_LR", r"F:\Laserdisc Datasets\LR\akira.mkv"))
+HR_PATH = Path(os.environ.get("FRAMEALIGNER_TEST_HR", r"F:\Laserdisc Datasets\HR\akira.mkv"))
 
 
-def main():
-    if not LR_PATH.exists() or not HR_PATH.exists():
-        print("Akira test pair not found, skipping.")
-        return
+@pytest.mark.skipif(
+    not (LR_PATH.exists() and HR_PATH.exists()),
+    reason=f"no test pair at {LR_PATH}; set FRAMEALIGNER_TEST_LR and FRAMEALIGNER_TEST_HR",
+)
+def test_real_pair():
 
     t0 = time.time()
     print("=== 1. PROBE ===")
@@ -59,7 +68,7 @@ def main():
     aligned_ok = 0
     for pair, stats in stream_matched_pairs(
         lr_info, hr_info, lr_tf, hr_tf, sol.time_map, samp_cfg,
-        lr_start=3880.0, lr_end=4000.0,
+        lr_start=lr_info.duration * 0.5, lr_end=lr_info.duration * 0.5 + 120.0,
     ):
         ta = time.time()
         res = align_pair(pair.lr_bgr, pair.hr_bgr, align_dis)
@@ -78,8 +87,3 @@ def main():
 
     print(f"\nMatched & aligned {aligned_ok} pairs in {time.time() - t2:.2f}s | stats={stats.to_dict()}")
     assert aligned_ok >= 5, f"Expected at least 5 aligned pairs, got {aligned_ok}"
-    print("ALL AKIRA VALIDATION CHECKS PASSED!")
-
-
-if __name__ == "__main__":
-    main()

@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { ArchiveRestore, ChevronDown, ChevronLeft, ChevronRight, ShieldAlert } from "lucide-react";
 import { alignedPreviewUrl, apiJson, fmtTimeMs } from "../api";
 import { Field, Segmented, Select } from "./fields";
@@ -6,6 +6,16 @@ import WipeCompare from "./WipeCompare";
 
 const METHODS = [["coupled_regrade", "Tone curve + 3×3"], ["lab_meanstd", "Lab mean-std"], ["lab_pdf", "Lab PDF"], ["histogram", "RGB histogram"], ["reinhard", "Reinhard"]];
 const STRIP = 11;
+
+/** Frames whose LR-to-HR offset differs from the frames around them: a repeated drawing, or a real edit. */
+function oddTiming(records) {
+  const list = records.filter((r) => r.offset != null && r.status !== "align_failed").sort((a, b) => a.t_lr - b.t_lr);
+  const odd = list.filter((r, i) => {
+    const near = [...list.slice(Math.max(0, i - 4), i), ...list.slice(i + 1, i + 5)].map((x) => x.offset).sort((a, b) => a - b);
+    return near.length >= 4 && Math.abs(r.offset - near[Math.floor(near.length / 2)]) > 0.3;
+  });
+  return new Set(odd.map((r) => r.filename));
+}
 
 export default function ReviewView({ config, setConfig, target, setTarget, version, summary, onCounts, onGo, notify }) {
   const names = config.pairs.map((p) => p.name);
@@ -21,23 +31,29 @@ export default function ReviewView({ config, setConfig, target, setTarget, versi
   const [variant, setVariant] = useState("LR_HRColor");
   const [test, setTest] = useState(null);
   const [testing, setTesting] = useState(false);
+  const moving = useRef(new Set()); // frames whose move hasn't been confirmed yet
+
+  const shownVideo = useRef(pairName);
+  shownVideo.current = pairName;
 
   const load = () => {
     if (!pairName) return setRecords([]);
     apiJson(`/api/pairs/${encodeURIComponent(pairName)}/records?${new URLSearchParams({ output_dir: config.output_dir })}`)
-      .then((d) => setRecords(d.records || []))
+      .then((d) => shownVideo.current === pairName && setRecords(d.records || []))
       .catch((e) => { setRecords([]); notify(e.message, { error: true }); });
   };
   useEffect(() => { setRecords(null); load(); }, [pairName, config.output_dir, version]);
 
+  const odd = useMemo(() => oddTiming(records || []), [records]);
   const shown = useMemo(() => {
     let list = (records || []).filter((r) => r.status !== "align_failed");
     if (filter === "ghost") list = list.filter((r) => (r.qc?.ghost_score || 0) >= 0.12);
+    else if (filter === "odd") list = list.filter((r) => odd.has(r.filename));
     else if (filter !== "all") list = list.filter((r) => r.status === filter);
     if (sort === "match") list = [...list].sort((a, b) => (a.align?.ncc_after || 0) - (b.align?.ncc_after || 0));
     if (sort === "ghost") list = [...list].sort((a, b) => (b.qc?.ghost_score || 0) - (a.qc?.ghost_score || 0));
     return list;
-  }, [records, filter, sort]);
+  }, [records, odd, filter, sort]);
 
   const at = Math.max(0, shown.findIndex((r) => r.filename === file));
   const rec = shown[at];
@@ -46,8 +62,19 @@ export default function ReviewView({ config, setConfig, target, setTarget, versi
   const all = (records || []).filter((r) => r.status !== "align_failed");
   const count = (s) => all.filter((r) => r.status === s).length;
 
+  // Several moves can be under way at once, so each one changes the newest list, not the one it started from
+  const latest = useRef([]);
+  latest.current = records || [];
+  const apply = (change) => {
+    latest.current = latest.current.map(change);
+    setRecords(latest.current);
+    onCounts(pairName, latest.current);
+  };
+
   const toggle = async () => {
-    if (!rec) return;
+    if (!rec || moving.current.has(rec.filename)) return;
+    moving.current.add(rec.filename);
+    const video = pairName;
     const out = rec.status === "kept";
     // When the frame leaves the current filter, carry on from its neighbour instead of jumping to the start
     const neighbour = shown[at + 1] || shown[at - 1];
@@ -56,12 +83,14 @@ export default function ReviewView({ config, setConfig, target, setTarget, versi
         method: "POST",
         body: JSON.stringify({ output_dir: config.output_dir, filename: rec.filename, quarantine: out }),
       });
-      const next = records.map((r) => (r.filename === rec.filename ? { ...r, status: out ? "quarantined" : "kept" } : r));
-      setRecords(next);
-      onCounts(pairName, next);
+      if (shownVideo.current !== video) return;
+      apply((r) => (r.filename === rec.filename ? { ...r, status: out ? "quarantined" : "kept" } : r));
       if ((filter === "kept" || filter === "quarantined") && neighbour) setFile(neighbour.filename);
     } catch (e) {
       notify(e.message, { error: true });
+      if (e.status === 404) load(); // the list here is out of date
+    } finally {
+      moving.current.delete(rec.filename);
     }
   };
 
@@ -81,9 +110,7 @@ export default function ReviewView({ config, setConfig, target, setTarget, versi
   const restoreAll = async () => {
     try {
       const d = await apiJson(`/api/pairs/${encodeURIComponent(pairName)}/restore-all`, { method: "POST", body: JSON.stringify({ path: config.output_dir }) });
-      const next = records.map((r) => (r.status === "quarantined" ? { ...r, status: "kept" } : r));
-      setRecords(next);
-      onCounts(pairName, next);
+      apply((r) => (r.status === "quarantined" ? { ...r, status: "kept" } : r));
       notify(`Restored ${d.restored} frames.`);
     } catch (e) {
       notify(e.message, { error: true });
@@ -140,7 +167,7 @@ export default function ReviewView({ config, setConfig, target, setTarget, versi
             label="Show"
             value={filter}
             onChange={(f) => { setFilter(f); setTest(null); }}
-            options={[["all", `All ${all.length}`], ["kept", `Kept ${count("kept")}`], ["quarantined", `Quarantined ${count("quarantined")}`], ["ghost", "Ghosting"]]}
+            options={[["all", `All ${all.length}`], ["kept", `Kept ${count("kept")}`], ["quarantined", `Quarantined ${count("quarantined")}`], ["ghost", "Ghosting"], ...(odd.size ? [["odd", `Odd timing ${odd.size}`]] : [])]}
           />
         </div>
         <div className="row">
@@ -191,12 +218,18 @@ export default function ReviewView({ config, setConfig, target, setTarget, versi
                 <dt>File</dt><dd>{rec.filename}</dd>
                 <dt>LR time</dt><dd>{fmtTimeMs(rec.t_lr)}</dd>
                 <dt>HR time</dt><dd>{fmtTimeMs(rec.t_hr)}</dd>
-                <dt>LR size</dt><dd>{rec.align?.lr_width}×{rec.align?.lr_height}</dd>
-                <dt>Alignment</dt><dd>{rec.align?.ncc_before?.toFixed(3)} to {rec.align?.ncc_after?.toFixed(3)}</dd>
-                <dt>Method</dt><dd>{rec.align?.method_used}</dd>
+                {rec.align && (
+                  <>
+                    <dt>LR size</dt><dd>{rec.align.lr_width}×{rec.align.lr_height}</dd>
+                    <dt>Alignment</dt><dd>{rec.align.ncc_before?.toFixed(3)} to {rec.align.ncc_after?.toFixed(3)}</dd>
+                    <dt>Method</dt><dd>{rec.align.method_used}</dd>
+                  </>
+                )}
                 <dt>Ghosting</dt><dd style={{ color: ghost >= config.qc.ghost_strong_alpha ? "var(--red-ink)" : undefined }}>{ghost.toFixed(3)}</dd>
                 <dt>Shifted, foreign</dt><dd>{(rec.qc?.shifted_alpha || 0).toFixed(2)}, {(rec.qc?.foreign_alpha || 0).toFixed(2)}</dd>
-                <dt>Colour blend</dt><dd>{((rec.qc?.color_ghost_share || 0) * 100).toFixed(1)}%</dd>
+                {config.qc.ghost_check_color_consistency && <><dt>Colour blend</dt><dd>{((rec.qc?.color_ghost_share || 0) * 100).toFixed(1)}%</dd></>}
+                {odd.has(rec.filename) && <><dt>Timing</dt><dd style={{ color: "var(--orange-ink)" }}>Differs from nearby frames. Check that LR and HR show the same moment.</dd></>}
+                {rec.rebuilt && <><dt>Note</dt><dd>The list of frames was damaged and rebuilt, so the measurements are gone.</dd></>}
                 {rec.qc?.reasons?.length > 0 && <><dt>Flagged for</dt><dd style={{ color: "var(--orange-ink)" }}>{rec.qc.reasons.join(", ")}</dd></>}
               </dl>
               <p className="dim small" style={{ marginTop: 16 }}>Arrow keys step through frames, Q quarantines or restores, F flickers.</p>

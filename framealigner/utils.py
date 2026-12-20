@@ -5,13 +5,49 @@ exact O(H*W) maximal inscribed rectangle, timecode parsing, and geometry helpers
 
 from __future__ import annotations
 
+import json
+import os
 import re
+import threading
+import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional, Tuple
+from typing import Any, Optional, Tuple
 
 import cv2
 import numpy as np
+
+
+class JobCancelled(Exception):
+    """Raised inside long steps when the user presses Stop."""
+
+
+# ============================================================================
+# SAFE FILE WRITES
+# ============================================================================
+
+def replace_file(src: Path, dst: Path) -> None:
+    """Move src over dst. Waits briefly, because Windows refuses while another program reads the file."""
+    for attempt in range(12):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            if attempt == 11:
+                raise
+            time.sleep(0.05 * (attempt + 1))
+
+
+def write_json(path: Path, data: Any) -> None:
+    """Write the whole file or leave the old one untouched, even if the app is killed halfway."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f"{path.name}.{os.getpid()}-{threading.get_ident()}.tmp")
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2)
+        replace_file(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 # ============================================================================
@@ -141,41 +177,37 @@ def imread_bgr(path: Path | str) -> Optional[np.ndarray]:
         return None
 
 
-def imread_gray(path: Path | str) -> Optional[np.ndarray]:
-    """Read image as grayscale uint8, safely supporting Unicode paths on Windows."""
-    try:
-        data = np.fromfile(str(path), dtype=np.uint8)
-        if data.size == 0:
-            return None
-        return cv2.imdecode(data, cv2.IMREAD_GRAYSCALE)
-    except Exception:
-        return None
-
-
-def imwrite_image(path: Path | str, img: np.ndarray, params: Optional[list[int]] = None) -> bool:
-    """Write image safely supporting Unicode paths on Windows."""
+def imwrite_image(path: Path | str, img: np.ndarray, params: Optional[list[int]] = None) -> None:
+    """Write image (Unicode paths are fine on Windows). Raises OSError if it cannot be saved."""
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
-    ext = p.suffix.lower() or ".png"
+    ok, buf = cv2.imencode(p.suffix.lower() or ".png", img, params or [])
+    if not ok:
+        raise OSError(f"Could not encode {p.name}")
     try:
-        ok, buf = cv2.imencode(ext, img, params or [])
-        if not ok:
-            return False
-        buf.tofile(str(p))
-        return True
-    except Exception:
-        return False
+        with open(p, "wb") as f:
+            f.write(buf.tobytes())
+    except OSError as exc:
+        p.unlink(missing_ok=True)  # never leave half an image behind
+        raise OSError(f"Could not save {p}: {exc.strerror or exc}") from exc
+
+
+def image_size(path: Path) -> Optional[Tuple[int, int]]:
+    """(width, height), read from the header for PNG so it costs next to nothing."""
+    try:
+        with open(path, "rb") as f:
+            head = f.read(24)
+    except OSError:
+        return None
+    if head[:8] == b"\x89PNG\r\n\x1a\n" and head[12:16] == b"IHDR":
+        return int.from_bytes(head[16:20], "big"), int.from_bytes(head[20:24], "big")
+    img = imread_bgr(path)
+    return (img.shape[1], img.shape[0]) if img is not None else None
 
 
 def encode_jpeg_bytes(img: np.ndarray, quality: int = 88) -> bytes:
     """Encode BGR image to JPEG bytes in memory (for UI previews)."""
     ok, buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, quality])
-    return buf.tobytes() if ok else b""
-
-
-def encode_png_bytes(img: np.ndarray, compression: int = 3) -> bytes:
-    """Encode BGR image to PNG bytes in memory."""
-    ok, buf = cv2.imencode(".png", img, [cv2.IMWRITE_PNG_COMPRESSION, compression])
     return buf.tobytes() if ok else b""
 
 
@@ -217,43 +249,6 @@ def hamming_distance_vec(target: np.uint64, hashes: np.ndarray) -> np.ndarray:
     xor = np.bitwise_xor(hashes.astype(np.uint64), np.uint64(target))
     byte_view = xor.view(np.uint8).reshape(-1, 8)
     return _POPCOUNT_LUT[byte_view].sum(axis=1, dtype=np.int32)
-
-
-# ============================================================================
-# TIMECODE HELPERS
-# ============================================================================
-
-def parse_timecode(value: Optional[str | float | int]) -> Optional[float]:
-    """Parse HH:MM:SS(.mmm), MM:SS(.mmm), or float seconds -> float seconds."""
-    if value is None:
-        return None
-    if isinstance(value, (int, float)):
-        return float(value) if value >= 0 else None
-    s = str(value).strip()
-    if not s or s.lower() in ("none", "null"):
-        return None
-    m = re.match(r"^(\d+):(\d+):(\d+(?:\.\d+)?)$", s)
-    if m:
-        return int(m.group(1)) * 3600.0 + int(m.group(2)) * 60.0 + float(m.group(3))
-    m = re.match(r"^(\d+):(\d+(?:\.\d+)?)$", s)
-    if m:
-        return int(m.group(1)) * 60.0 + float(m.group(2))
-    try:
-        return float(s)
-    except ValueError:
-        return None
-
-
-def format_timecode(seconds: Optional[float], include_ms: bool = False) -> str:
-    """Format seconds as HH:MM:SS or HH:MM:SS.mmm."""
-    if seconds is None or seconds < 0:
-        return "00:00:00"
-    h = int(seconds // 3600)
-    m = int((seconds % 3600) // 60)
-    s = seconds % 60.0
-    if include_ms:
-        return f"{h:02d}:{m:02d}:{s:06.3f}"
-    return f"{h:02d}:{m:02d}:{int(s):02d}"
 
 
 def natural_sort_key(text: str):

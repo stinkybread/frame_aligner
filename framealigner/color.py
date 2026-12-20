@@ -15,7 +15,7 @@ Implements:
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Dict, List, Optional, Tuple
+from typing import List, Tuple
 
 import cv2
 import numpy as np
@@ -47,6 +47,12 @@ class ColorFitReport:
 # COUPLED GRADE-NEUTRAL SOLVER: correct(src) = A @ g(src) + c
 # ============================================================================
 
+# Limits from SRDC9 color_regrade.py
+MIN_REGRADE_PIXELS = 2000   # fewer usable pixels: leave the frame alone
+MIN_COLOUR_SPREAD = 2.5     # below this: tone curves and an offset, no matrix
+MAX_MATRIX_CHANGE = 1.25    # ||A - I|| above this: same fallback
+
+
 def _apply_curve(v: np.ndarray, gamma: float, gain: float, lift: float) -> np.ndarray:
     return gain * 255.0 * np.power(np.clip(v / 255.0, 0.0, 1.0), gamma) + lift
 
@@ -54,11 +60,11 @@ def _apply_curve(v: np.ndarray, gamma: float, gain: float, lift: float) -> np.nd
 def _extract_correspondences(
     hr_bgr: np.ndarray,
     lr_bgr: np.ndarray,
-    max_side: int = 384,
+    max_side: int = 512,
     blur_sigma: float = 1.0,
-    clip_eps: int = 4,
+    clip_eps: int = 3,
     edge_drop: float = 0.25,
-    max_px: int = 40000,
+    max_px: int = 120000,
 ) -> Tuple[np.ndarray, np.ndarray]:
     """Return masked (lr_bgr_f64, hr_bgr_f64) correspondences in common LR-derived space."""
     h_lr, w_lr = lr_bgr.shape[:2]
@@ -87,7 +93,7 @@ def _extract_correspondences(
     return lr_rgb, hr_rgb
 
 
-def _fit_channel_curves(src: np.ndarray, dst: np.ndarray, n_bins: int = 48, min_count: int = 35) -> List[Tuple[float, float, float]]:
+def _fit_channel_curves(src: np.ndarray, dst: np.ndarray, n_bins: int = 48, min_count: int = 40) -> List[Tuple[float, float, float]]:
     curves = []
     gammas = np.linspace(0.5, 2.0, 31)
     for k in range(3):
@@ -125,7 +131,7 @@ def _fit_channel_curves(src: np.ndarray, dst: np.ndarray, n_bins: int = 48, min_
     return curves
 
 
-def _solve_huber_ridge_matrix(x: np.ndarray, y: np.ndarray, ridge: float = 0.05, huber_delta: float = 2.0, iters: int = 5) -> Tuple[np.ndarray, np.ndarray]:
+def _solve_huber_ridge_matrix(x: np.ndarray, y: np.ndarray, ridge: float = 1e-3, huber_delta: float = 2.0, iters: int = 5) -> Tuple[np.ndarray, np.ndarray]:
     n = x.shape[0]
     mx = x.mean(axis=0)
     Xc = x - mx
@@ -167,28 +173,33 @@ def coupled_regrade(
     lr_px, hr_px = _extract_correspondences(hr_bgr, lr_bgr, edge_drop=edge_drop)
     src_px, dst_px = (hr_px, lr_px) if reverse_hr_to_lr else (lr_px, hr_px)
 
-    if src_px.shape[0] < 200:
+    if src_px.shape[0] == 0:
         return target_bgr.copy(), ColorFitReport(method="coupled_regrade", tier="passthrough")
 
     raw_delta = float(np.abs((dst_px - src_px).mean(axis=0)).max())
     rmse_b = float(np.sqrt(np.mean(np.sum((dst_px - src_px) ** 2, axis=1))))
+    if src_px.shape[0] < MIN_REGRADE_PIXELS:
+        return target_bgr.copy(), ColorFitReport(
+            method="coupled_regrade", tier="passthrough",
+            delta_before=raw_delta, delta_after=raw_delta, rmse_before=rmse_b, rmse_after=rmse_b,
+        )
 
     curves = _fit_channel_curves(src_px, dst_px) if use_curves else [(1.0, 1.0, 0.0)] * 3
     curved_px = src_px.copy()
     for k in range(3):
         curved_px[:, k] = _apply_curve(curved_px[:, k], *curves[k])
 
-    # Degeneracy gate before fitting 3x3 matrix
-    spread = np.std(curved_px, axis=0)
-    use_matrix = bool(np.all(spread >= 2.5))
+    # A frame with few distinct colours cannot pin down a 3x3 matrix, even when every channel varies.
+    # Measured the way SRDC9 does: along the direction in which the colours vary least.
+    spread = float(np.sqrt(max(np.linalg.eigvalsh(np.cov(src_px.T)).min(), 0.0)))
+    use_matrix = spread >= MIN_COLOUR_SPREAD
     tier = "curves_offset"
     A = np.eye(3, dtype=np.float64)
     c = (dst_px - curved_px).mean(axis=0)
 
     if use_matrix:
         A_cand, c_cand = _solve_huber_ridge_matrix(curved_px, dst_px)
-        # Ensure matrix isn't wildly ill-conditioned
-        if float(np.max(np.abs(A_cand - np.eye(3)))) <= 1.25 and np.all(np.isfinite(A_cand)):
+        if np.all(np.isfinite(A_cand)) and float(np.linalg.norm(A_cand - np.eye(3))) <= MAX_MATRIX_CHANGE:
             A, c = A_cand, c_cand
             tier = "full"
 

@@ -19,7 +19,7 @@ smears, exact scale mismatch) and diagnostic overlay rendering for the Web Studi
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Tuple
+from typing import List, Optional, Tuple
 
 import cv2
 import numpy as np

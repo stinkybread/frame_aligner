@@ -8,7 +8,7 @@ import WipeCompare from "./WipeCompare";
 
 const size = (c) => `${c.right - c.left}×${c.bottom - c.top}`;
 
-export default function SyncView({ config, syncMap, job, selectedId, setSelectedId, onSync, onGo }) {
+export default function SyncView({ config, syncMap, saves, job, selectedId, setSelectedId, onSync, onGo }) {
   const queue = config.pairs.filter((p) => p.enabled);
   const active = config.pairs.find((p) => p.id === selectedId) || queue[0] || config.pairs[0];
   const data = active ? syncMap[active.id] : null;
@@ -54,7 +54,7 @@ export default function SyncView({ config, syncMap, job, selectedId, setSelected
       .catch(() => alive && setMeta(null))
       .finally(() => alive && setLoading(false));
     return () => { alive = false; };
-  }, [sol?.ok, time, active?.id, data?.updated, config.output_dir, exact, align]);
+  }, [sol?.ok, time, active?.id, data?.updated, config.output_dir, exact, align, saves]);
 
   if (!active) {
     return (
@@ -65,7 +65,7 @@ export default function SyncView({ config, syncMap, job, selectedId, setSelected
   }
 
   const status = syncStatus(active, job, syncMap);
-  const url = (mode) => syncPreviewUrl(config.output_dir, active.id, time, mode, exact, align, data?.updated);
+  const url = (mode) => syncPreviewUrl(config.output_dir, active.id, time, mode, exact, align, `${data?.updated}-${saves}`);
   const jump = (t) => { setScrub(t); setTime(t); };
   const segs = sol?.time_map?.segments || [];
 

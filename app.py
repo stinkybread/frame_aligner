@@ -8,6 +8,7 @@ Usage:
 """
 
 import argparse
+import os
 import threading
 import time
 import webbrowser
@@ -22,7 +23,10 @@ def main():
     parser.add_argument("--no-browser", action="store_true")
     args = parser.parse_args()
 
-    url = f"http://{args.host}:{args.port}"
+    # The server only answers on this address; see server/access.py
+    os.environ["FRAMEALIGNER_HOST"] = args.host
+    shown = "127.0.0.1" if args.host in ("0.0.0.0", "::") else args.host
+    url = f"http://{shown}:{args.port}"
     print(f"\n  FrameAligner Studio running at {url}\n")
 
     if not args.no_browser:

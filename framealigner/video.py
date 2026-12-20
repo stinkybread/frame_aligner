@@ -6,9 +6,9 @@ and sliding-window frame buffering built directly on PyAV (zero external CLI too
 from __future__ import annotations
 
 from collections import deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Deque, Iterator, List, Optional, Tuple
+from typing import Deque, Dict, Iterator, List, Optional, Tuple
 
 import av
 import cv2
@@ -38,10 +38,6 @@ class VideoInfo:
     color_primaries: Optional[str] = None
     color_trc: Optional[str] = None
     audio_streams: int = 0
-
-    @property
-    def aspect(self) -> float:
-        return (self.width / self.height) if self.height > 0 else 0.0
 
     def to_dict(self) -> dict:
         return {
@@ -171,6 +167,15 @@ def probe_video(path: str | Path, check_interlacing: bool = True) -> VideoInfo:
 # FAST FRAME PLANE & COLOR EXTRACTION
 # ============================================================================
 
+def frame_seconds(frame: av.VideoFrame, stream_time_base: float) -> float:
+    """
+    Presentation time in seconds. Filters such as bwdif/yadif output frames with their own,
+    finer time base, so the stream's time base is only a fallback.
+    """
+    tb = frame.time_base
+    return float(frame.pts * tb) if tb else float(frame.pts) * stream_time_base
+
+
 def extract_luma_plane(frame: av.VideoFrame) -> np.ndarray:
     """
     Zero-copy (or 10-bit normalized) extraction of the Y luma plane as uint8 (H, W).
@@ -191,46 +196,74 @@ def extract_luma_plane(frame: av.VideoFrame) -> np.ndarray:
     return cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
 
 
-def _hable_tonemap_rgb_float(rgb: np.ndarray) -> np.ndarray:
-    """Vectorized Uncharted-2 / Hable filmic tone mapping for HDR linear RGB -> SDR [0,1]."""
+_BT2020_TO_BT709 = np.array([
+    [1.6605, -0.5876, -0.0728],
+    [-0.1246, 1.1329, -0.0083],
+    [-0.0182, -0.1006, 1.1187],
+], dtype=np.float32)
+_LUMA_2020 = np.array([0.2627, 0.6780, 0.0593], dtype=np.float32)
+
+
+def _pq_to_linear(rgb: np.ndarray) -> np.ndarray:
+    """SMPTE ST 2084 (HDR10, Dolby Vision base layer) signal -> light, 1.0 = 100 nits."""
+    m1, m2 = 2610.0 / 16384.0, 2523.0 / 32.0
+    c1, c2, c3 = 3424.0 / 4096.0, 2413.0 / 128.0, 2392.0 / 128.0
+    p = np.power(np.clip(rgb, 0.0, 1.0), 1.0 / m2)
+    return np.power(np.maximum(p - c1, 0.0) / np.maximum(c2 - c3 * p, 1e-6), 1.0 / m1) * 100.0
+
+
+def _hlg_to_linear(rgb: np.ndarray) -> np.ndarray:
+    """ARIB STD-B67 (broadcast HDR) signal -> light on a 1000-nit display, 1.0 = 100 nits."""
+    a, b, c = 0.17883277, 0.28466892, 0.55991073
+    v = np.clip(rgb, 0.0, 1.0)
+    scene = np.where(v <= 0.5, v * v / 3.0, (np.exp((v - c) / a) + b) / 12.0)
+    y = np.maximum(scene @ _LUMA_2020, 1e-6)[..., None]
+    return scene * np.power(y, 0.2) * 10.0
+
+
+def _tonemap_to_sdr(rgb: np.ndarray, transfer: str = "pq") -> np.ndarray:
+    """HDR BT.2020 signal in [0, 1] -> SDR BT.709 signal in [0, 1] (Hable filmic curve)."""
     def _hable(x):
         A, B, C, D, E, F = 0.15, 0.50, 0.10, 0.20, 0.02, 0.30
         return ((x * (A * x + C * B) + D * E) / (x * (A * x + B) + D * F)) - E / F
 
-    # PQ (ST 2084) EOTF approximation to linear light (normalized to 100 nits)
-    m1 = 2610.0 / 16384.0
-    m2 = 2523.0 / 32.0
-    c1 = 3424.0 / 4096.0
-    c2 = 2413.0 / 128.0
-    c3 = 2392.0 / 128.0
-    p = np.power(np.clip(rgb, 0.0, 1.0), 1.0 / m2)
-    linear = np.power(np.maximum(p - c1, 0.0) / np.maximum(c2 - c3 * p, 1e-6), 1.0 / m1) * 100.0
+    linear = _hlg_to_linear(rgb) if transfer == "hlg" else _pq_to_linear(rgb)
+    linear = np.maximum(linear @ _BT2020_TO_BT709.T, 0.0)
     mapped = _hable(linear * 2.0) / _hable(11.2)
     # Rec.709 OETF gamma
     sdr = np.where(mapped < 0.018, 4.5 * mapped, 1.099 * np.power(np.maximum(mapped, 0.0), 0.45) - 0.099)
     return np.clip(sdr, 0.0, 1.0)
 
 
-def frame_to_bgr(frame: av.VideoFrame, chroma_lanczos: bool = True, tonemap_hdr: bool = False) -> np.ndarray:
+def _source_matrix(frame: av.VideoFrame) -> Optional[str]:
+    """
+    Colour matrix to assume when the file does not name one. Players treat untagged HD as
+    BT.709 and SD as BT.601; the decoder alone would use BT.601 for everything.
+    """
+    if int(frame.colorspace) != 2 or not frame.format.name.startswith(("yuv", "nv", "p0")):
+        return None  # tagged (or not YUV): the decoder already does the right thing
+    return "ITU709" if (frame.width > 1024 or frame.height > 576) else "ITU601"
+
+
+def frame_to_bgr(
+    frame: av.VideoFrame,
+    chroma_lanczos: bool = True,
+    tonemap_hdr: bool = False,
+    hdr_transfer: str = "pq",
+) -> np.ndarray:
     """Convert an av.VideoFrame to uint8 BGR with high-quality chroma upsampling."""
     if tonemap_hdr:
-        try:
-            rgb16 = frame.to_ndarray(format="rgb48le")
-            rgb_f = rgb16.astype(np.float32) / 65535.0
-            sdr = _hable_tonemap_rgb_float(rgb_f)
-            bgr = (sdr[:, :, ::-1] * 255.0 + 0.5).astype(np.uint8)
-            return np.ascontiguousarray(bgr)
-        except Exception:
-            pass
+        rgb16 = frame.to_ndarray(format="rgb48le")
+        sdr = _tonemap_to_sdr(rgb16.astype(np.float32) / 65535.0, hdr_transfer)
+        return np.ascontiguousarray((sdr[:, :, ::-1] * 255.0 + 0.5).astype(np.uint8))
 
+    kw = {}
+    matrix = _source_matrix(frame)
+    if matrix:
+        kw["src_colorspace"] = matrix
     if chroma_lanczos:
-        try:
-            # High-quality Lanczos chroma upsampling via libswscale in-process
-            reformatted = frame.reformat(format="bgr24", interpolation="LANCZOS")
-            return reformatted.to_ndarray(format="bgr24")
-        except Exception:
-            pass
-    return frame.to_ndarray(format="bgr24")
+        kw["interpolation"] = "LANCZOS"
+    return frame.reformat(format="bgr24", **kw).to_ndarray()
 
 
 # ============================================================================
@@ -259,6 +292,7 @@ class FrameTransform:
     post_crop: Optional[Rect] = None
     chroma_lanczos: bool = True
     tonemap_hdr: bool = False
+    hdr_transfer: str = "pq"
     deinterlace: bool = False
     deinterlace_filter: str = "bwdif"
 
@@ -271,6 +305,12 @@ class FrameTransform:
             return self.pre_crop.width, self.pre_crop.height
         return native_w, native_h
 
+    def to_bgr(self, frame: av.VideoFrame) -> np.ndarray:
+        return frame_to_bgr(
+            frame, chroma_lanczos=self.chroma_lanczos,
+            tonemap_hdr=self.tonemap_hdr, hdr_transfer=self.hdr_transfer,
+        )
+
     def apply(self, img: np.ndarray) -> np.ndarray:
         out = img
         if self.pre_crop is not None:
@@ -280,18 +320,6 @@ class FrameTransform:
         if self.post_crop is not None:
             out = self.post_crop.crop(out)
         return out
-
-    def without_post_crop(self) -> "FrameTransform":
-        return FrameTransform(
-            pre_crop=self.pre_crop,
-            resize_wh=self.resize_wh,
-            resize_interp=self.resize_interp,
-            post_crop=None,
-            chroma_lanczos=self.chroma_lanczos,
-            tonemap_hdr=self.tonemap_hdr,
-            deinterlace=self.deinterlace,
-            deinterlace_filter=self.deinterlace_filter,
-        )
 
 
 def compute_lr_resize_wh(info: VideoInfo, pre_crop: Optional[Rect], cfg: PreprocessConfig) -> Optional[Tuple[int, int]]:
@@ -318,6 +346,11 @@ def compute_lr_resize_wh(info: VideoInfo, pre_crop: Optional[Rect], cfg: Preproc
         th -= th % 2
         return (tw, max(2, th))
     return None
+
+
+def _is_hlg(color_trc: Optional[str]) -> bool:
+    name = (color_trc or "").lower()
+    return name == "18" or "b67" in name or "hlg" in name
 
 
 def build_transform(
@@ -349,6 +382,7 @@ def build_transform(
         post_crop=post_crop,
         chroma_lanczos=cfg.chroma_upsample_lanczos,
         tonemap_hdr=tonemap,
+        hdr_transfer="hlg" if _is_hlg(info.color_trc) else "pq",
         deinterlace=deint,
         deinterlace_filter=cfg.deinterlace_filter,
     )
@@ -375,6 +409,14 @@ class DeinterlaceGraph:
 
     def push_pull(self, frame: av.VideoFrame) -> List[av.VideoFrame]:
         self._buf.push(frame)
+        return self._drain()
+
+    def flush(self) -> List[av.VideoFrame]:
+        """The filter holds back the last frame until it is told the video has ended."""
+        self._buf.push(None)
+        return self._drain()
+
+    def _drain(self) -> List[av.VideoFrame]:
         out = []
         while True:
             try:
@@ -440,11 +482,13 @@ def probe_borders(
     if len(bounds) < 2:
         return None
 
+    # A real border is dark in every scene. Night scenes are dark at the edges too, so trust the
+    # frames that show the most picture (ignoring the odd noisy one) rather than the average.
     rect = even_clamp(
-        float(np.percentile([b.left for b in bounds], 75)),
-        float(np.percentile([b.top for b in bounds], 75)),
-        float(np.percentile([b.right for b in bounds], 25)),
-        float(np.percentile([b.bottom for b in bounds], 25)),
+        float(np.percentile([b.left for b in bounds], 15)),
+        float(np.percentile([b.top for b in bounds], 15)),
+        float(np.percentile([b.right for b in bounds], 85)),
+        float(np.percentile([b.bottom for b in bounds], 85)),
         info.width,
         info.height,
     )
@@ -463,64 +507,60 @@ def grab_frame_at(
     path: str,
     t_sec: float,
     transform: Optional[FrameTransform] = None,
-    luma_only: bool = False,
 ) -> Tuple[Optional[float], Optional[np.ndarray]]:
-    """Seek and grab the frame whose PTS is closest to `t_sec`."""
+    """Seek and grab the frame whose PTS is closest to `t_sec` as BGR."""
+    tf = transform or FrameTransform()
     with av.open(path) as container:
         stream = container.streams.video[0]
         stream.codec_context.thread_type = "AUTO"
         tb = float(stream.time_base)
+        deint = DeinterlaceGraph(stream, tf.deinterlace_filter) if tf.deinterlace else None
         container.seek(int(max(0.0, t_sec - 0.1) / tb), stream=stream, backward=True, any_frame=False)
-        best_frame = None
-        best_ft = None
-        best_diff = float("inf")
-        for frame in container.decode(stream):
+
+        def _frames():
+            for raw in container.decode(stream):
+                yield from (deint.push_pull(raw) if deint else (raw,))
+            if deint:
+                yield from deint.flush()
+
+        best_frame, best_ft, best_diff = None, None, float("inf")
+        for frame in _frames():
             if frame.pts is None:
                 continue
-            ft = float(frame.pts * tb)
+            ft = frame_seconds(frame, tb)
             diff = abs(ft - t_sec)
             if diff < best_diff:
-                best_diff = diff
-                best_ft = ft
-                best_frame = frame
+                best_diff, best_ft, best_frame = diff, ft, frame
             elif ft > t_sec + 0.05 and best_frame is not None:
                 break
-        if best_frame is not None:
-            arr = (
-                extract_luma_plane(best_frame)
-                if luma_only
-                else frame_to_bgr(
-                    best_frame,
-                    chroma_lanczos=transform.chroma_lanczos if transform else True,
-                    tonemap_hdr=transform.tonemap_hdr if transform else False,
-                )
-            )
-            if transform is not None:
-                arr = transform.apply(arr)
-            return best_ft, arr
-    return None, None
+        if best_frame is None:
+            return None, None
+        return best_ft, tf.apply(tf.to_bgr(best_frame))
 
 
 class BufferedFrame:
-    """Lightweight decoded frame stored in RAM ring buffer (lazy BGR conversion)."""
-    __slots__ = ("pts", "luma", "_av_frame", "_transform", "_bgr_cache")
+    """Decoded frame in the RAM buffer. Keeps only the decoder's copy plus small thumbnails."""
+    __slots__ = ("pts", "small", "_av_frame", "_transform", "_bgr_cache")
 
-    def __init__(self, pts: float, luma: np.ndarray, av_frame: av.VideoFrame, transform: FrameTransform):
+    def __init__(self, pts: float, av_frame: av.VideoFrame, transform: FrameTransform):
         self.pts = pts
-        self.luma = luma
+        self.small: Dict[str, np.ndarray] = {}  # matcher thumbnails, filled on first use
         self._av_frame = av_frame
         self._transform = transform
         self._bgr_cache: Optional[np.ndarray] = None
 
+    @property
+    def luma(self) -> np.ndarray:
+        return self._transform.apply(extract_luma_plane(self._av_frame))
+
     def get_bgr(self) -> np.ndarray:
         if self._bgr_cache is None:
-            bgr = frame_to_bgr(
-                self._av_frame,
-                chroma_lanczos=self._transform.chroma_lanczos,
-                tonemap_hdr=self._transform.tonemap_hdr,
-            )
-            self._bgr_cache = self._transform.apply(bgr)
+            self._bgr_cache = self._transform.apply(self._transform.to_bgr(self._av_frame))
         return self._bgr_cache
+
+
+# Seconds kept behind the current window, so small steps back do not cost a seek
+KEEP_BEHIND_SEC = 1.0
 
 
 class SlidingVideoReader:
@@ -528,16 +568,26 @@ class SlidingVideoReader:
     Keeps a PyAV decoder open with a sliding RAM buffer of decoded frames.
     Consecutive queries within nearby timestamps reuse already-decoded frames
     without re-seeking or re-decoding the same GOPs.
+
+    Only frames the current window can still use are kept. `max_window_sec` is the longest window
+    that fits in `memory_budget` bytes; a 4K 10-bit frame is about 25 MB, so 4K gets a shorter one.
     """
 
-    def __init__(self, path: str, transform: FrameTransform, max_buffer_sec: float = 12.0):
+    def __init__(
+        self,
+        path: str,
+        transform: FrameTransform,
+        max_buffer_sec: float = 12.0,
+        memory_budget: float = 3e9,
+    ):
         self.path = path
         self.transform = transform
-        self.max_buffer_sec = max_buffer_sec
         self._container = av.open(path)
         self._stream = self._container.streams.video[0]
         self._stream.codec_context.thread_type = "AUTO"
         self._tb = float(self._stream.time_base)
+        self.max_window_sec = min(max_buffer_sec, max(2.5, memory_budget / self._bytes_per_sec() - KEEP_BEHIND_SEC))
+        self._keep_from = 0.0
         self._deint: Optional[DeinterlaceGraph] = None
         if transform.deinterlace:
             try:
@@ -547,6 +597,14 @@ class SlidingVideoReader:
         self._iter: Optional[Iterator[av.VideoFrame]] = None
         self._buf: Deque[BufferedFrame] = deque()
         self._eof = False
+
+    def _bytes_per_sec(self) -> float:
+        ctx = self._stream.codec_context
+        fmt = ctx.pix_fmt or ""
+        depth = 2 if any(b in fmt for b in ("10", "12", "16")) else 1
+        chroma = 3.0 if "444" in fmt else 2.0 if "422" in fmt else 1.5
+        fps = float(self._stream.average_rate or self._stream.guessed_rate or 24)
+        return max(1.0, ctx.width * ctx.height * chroma * depth * fps)
 
     def close(self) -> None:
         self._buf.clear()
@@ -580,29 +638,24 @@ class SlidingVideoReader:
                 break
             try:
                 raw_frame = next(self._iter)
-            except (StopIteration, av.EOFError):
+                frames = self._deint.push_pull(raw_frame) if self._deint is not None else [raw_frame]
+            except Exception:  # end of file, or damage we cannot decode past
                 self._eof = True
-                break
-            except Exception:
-                self._eof = True
-                break
-
-            frames = self._deint.push_pull(raw_frame) if self._deint is not None else [raw_frame]
+                frames = self._deint.flush() if self._deint is not None else []
             for f in frames:
                 if f.pts is None:
                     continue
-                pts = float(f.pts * self._tb)
-                y = self.transform.apply(extract_luma_plane(f))
-                self._buf.append(BufferedFrame(pts, y, f, self.transform))
+                self._buf.append(BufferedFrame(frame_seconds(f, self._tb), f, self.transform))
 
-            # Evict frames older than max_buffer_sec behind tail
-            if self._buf:
-                cutoff = self._buf[-1].pts - self.max_buffer_sec
-                while len(self._buf) > 1 and self._buf[0].pts < cutoff:
-                    self._buf.popleft()
+            while len(self._buf) > 1 and self._buf[0].pts < self._keep_from:
+                self._buf.popleft()
 
     def get_window(self, t_center: float, half_window: float) -> List[BufferedFrame]:
-        """Return all decoded frames in [t_center - half_window, t_center + half_window]."""
+        """
+        Return all decoded frames in [t_center - half_window, t_center + half_window],
+        shortened to `max_window_sec` if the request would not fit in memory.
+        """
+        half_window = min(half_window, self.max_window_sec / 2.0)
         t_lo = max(0.0, t_center - half_window)
         t_hi = t_center + half_window
 
@@ -616,6 +669,7 @@ class SlidingVideoReader:
             # Large jump forward -> cheaper to seek than decode > 6s of 1080p
             need_seek = True
 
+        self._keep_from = t_lo - KEEP_BEHIND_SEC
         if need_seek:
             self._seek_to(max(0.0, t_lo - 0.15))
 

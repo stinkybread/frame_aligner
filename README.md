@@ -19,7 +19,7 @@ First-principles, zero-external-tool video-to-dataset alignment, quality control
 - **Unified QC, Color Alignment & Curation**:
   - Combined shifted-copy opacity + foreign-edge opacity + flat-region color-consistency ghost detector with reversible quarantine.
   - Degradation-preserving **Coupled Monotonic Tone-Curve + Ridge 3×3 Matrix** grade solver (`LR_HRColor`, `HR_LRColor`) plus Lab Mean-Std, Lab PDF, Histogram, and Reinhard.
-  - Multi-metric Pareto sharpness/cleanliness ranking, Sharpness-NMS & Uniform Grid paired tiling, farthest-point pHash diversity `VAL/` split, and `manifest.json`.
+  - Multi-metric Pareto sharpness/cleanliness ranking, Sharpness-NMS & Uniform Grid paired tiling, held-out `VAL/` set picked for variety, and `manifest.json`.
 
 ## Quick Start
 ```bash
@@ -28,11 +28,14 @@ python app.py
 ```
 This launches the Local Web Studio at `http://127.0.0.1:8765` and opens your browser automatically.
 
+To reach it from another device on your network, start it with `python app.py --host 0.0.0.0`. Anyone on that network can then use it.
+
+## What changed
+See [CHANGELOG.md](CHANGELOG.md) for every change in plain words.
+
 ## Tests
 ```bash
-# Synthetic unit & integration tests (all core modules)
-python tests/test_synthetic.py
-
-# Real-world Akira LaserDisc vs Blu-ray validation
-python tests/test_akira.py
+pip install -r requirements-dev.txt
+python -m pytest tests
 ```
+The tests make their own small videos. To also check one of your real pairs, set `FRAMEALIGNER_TEST_LR` and `FRAMEALIGNER_TEST_HR` to the two files and run `python -m pytest tests/test_real_pair.py -s`.

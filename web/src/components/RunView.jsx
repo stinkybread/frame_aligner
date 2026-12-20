@@ -116,7 +116,7 @@ export default function RunView({ config, job, summary, frames, logs, version, o
             {!queue.length && <p className="dim">None ticked.</p>}
           </div>
           {!running && !finished && hasOld && (
-            <div className="notice soft small" style={{ marginTop: 12 }}>Running again aligns every frame from scratch. Frames you quarantined by hand can come back.</div>
+            <div className="notice soft small" style={{ marginTop: 12 }}>Running again aligns every frame from scratch, including any you quarantined by hand. The current ones move to a dated folder in the project.</div>
           )}
         </section>
       </div>

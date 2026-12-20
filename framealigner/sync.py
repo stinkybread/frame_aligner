@@ -13,7 +13,7 @@ Solves cross-source alignment without assuming shared clocks or frame numbers:
 from __future__ import annotations
 
 import hashlib
-import json
+import math
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, List, Optional, Tuple
@@ -23,13 +23,12 @@ import cv2
 import numpy as np
 
 from .config import PreprocessConfig, SyncConfig
-from .utils import Rect, even_clamp
+from .utils import JobCancelled, Rect, even_clamp
 from .video import (
     FrameTransform,
     VideoInfo,
     build_transform,
     extract_luma_plane,
-    frame_to_bgr,
     probe_borders,
 )
 
@@ -44,6 +43,8 @@ class SyncAnchor:
     t_hr: float
     score: float
     method: str = "fast"
+    # LR thumbnail, kept while solving so the anchor can be tested at another time; never saved
+    luma: Optional[np.ndarray] = field(default=None, repr=False, compare=False)
 
     @property
     def offset(self) -> float:
@@ -278,6 +279,7 @@ def _search_hr_window(
     hr_min_t: float,
     hr_max_t: float,
     step_sec: float = 0.25,
+    cancel_check: Optional[Callable[[], bool]] = None,
 ) -> Tuple[float, float]:
     """
     Search HR within [center_hr - half_win, center_hr + half_win] at `step_sec`
@@ -301,6 +303,8 @@ def _search_hr_window(
             break
         if ft < next_t:
             continue
+        if cancel_check and cancel_check():
+            return center_hr, 0.0
         next_t = ft + step_sec
         hg = _prep_sync_luma(hr_transform.apply(extract_luma_plane(f)))
         sc = _ncc_shift(lr_luma, hg)
@@ -331,6 +335,92 @@ def _search_hr_window(
     return best_t, max(0.0, best_score)
 
 
+# Two HR moments whose scores differ by less than this are treated as the same drawing shown twice
+REPEAT_MARGIN = 0.06
+
+
+def _no_tick() -> None:
+    pass
+
+
+class _HrProber:
+    """
+    Finds where an LR thumbnail sits in HR, preferring the time its neighbours predict.
+
+    Animation holds and loops drawings, so the best-scoring moment in a wide search is often a
+    repeat a fraction of a second or more away. A repeat only wins when it is clearly better
+    than the moment that agrees with the surrounding anchors.
+    """
+
+    def __init__(self, container, stream, transform: FrameTransform, t_min: float, t_max: float, min_ncc: float):
+        self._c, self._s, self._tf = container, stream, transform
+        self._t_min, self._t_max, self.min_ncc = t_min, t_max, min_ncc
+
+    def wide(self, luma: np.ndarray, center: float, half: float, step: float = 0.25) -> Tuple[float, float]:
+        return _search_hr_window(self._c, self._s, luma, center, half, self._tf, self._t_min, self._t_max, step)
+
+    def near(self, luma: np.ndarray, t: float) -> Tuple[float, float]:
+        """Best frame within a few frames of `t`."""
+        if not (self._t_min - 0.2 <= t <= self._t_max + 0.2):
+            return t, 0.0
+        return self.wide(luma, t, 0.2, step=0.0)
+
+
+def _settle_repeats(anchors: List[SyncAnchor], prober: _HrProber, rate: float, tick: Callable[[], None]) -> None:
+    """Move anchors that landed on a repeated drawing to the time their neighbours point to."""
+    for _ in range(2):
+        moved = False
+        for i, a in enumerate(anchors):
+            if a.luma is None:
+                continue
+            preds = [n.t_hr + rate * (a.t_lr - n.t_lr) for n in anchors[max(0, i - 2):i + 3] if n is not a]
+            agree = sum(abs(a.t_hr - p) <= 0.2 for p in preds)
+            if not preds or 2 * agree >= len(preds):
+                continue
+            preds = [p for p in preds if abs(a.t_hr - p) > 0.2]
+            tick()
+            best = max((prober.near(a.luma, p) for p in preds), key=lambda r: r[1])
+            if best[1] >= max(prober.min_ncc, a.score - REPEAT_MARGIN):
+                a.t_hr, a.score = best
+                moved = True
+        if not moved:
+            return
+
+
+def _base_rate(anchors: List[SyncAnchor]) -> float:
+    """HR seconds per LR second, ignoring edits. Exactly 1 unless the sources clearly run apart."""
+    if len(anchors) < 2:
+        return 1.0
+    dts = np.diff([a.t_lr for a in anchors])
+    dhs = np.diff([a.t_hr for a in anchors])
+    valid = dts > 5.0
+    if not valid.any():
+        return 1.0
+    rate = float(np.clip(np.median(dhs[valid] / dts[valid]), 0.94, 1.06))
+    return 1.0 if abs(rate - 1.0) < 0.002 else rate
+
+
+def find_lr_frame_in_hr(
+    hr_info: VideoInfo,
+    hr_transform: FrameTransform,
+    lr_luma: np.ndarray,
+    t_guess: float,
+    reach: float,
+    t_min: float,
+    t_max: float,
+    min_ncc: float,
+    cancel_check: Optional[Callable[[], bool]] = None,
+) -> Optional[float]:
+    """Search far from the expected time for one LR frame. Slow; for when the matcher is lost."""
+    with av.open(hr_info.path) as c:
+        s = c.streams.video[0]
+        s.codec_context.thread_type = "AUTO"
+        t, score = _search_hr_window(
+            c, s, _prep_sync_luma(lr_luma), t_guess, reach, hr_transform, t_min, t_max, step_sec=0.25, cancel_check=cancel_check,
+        )
+    return t if score >= min_ncc else None
+
+
 # ============================================================================
 # LAYER 1B: BLIND GLOBAL MULTI-BURST ACQUISITION (ZERO CLOCK ASSUMPTION)
 # ============================================================================
@@ -350,6 +440,7 @@ def _build_or_load_hr_index(
     step_sec: float,
     cache_dir: Optional[Path],
     progress_cb: Optional[Callable[[str, float], None]] = None,
+    tick: Callable[[], None] = _no_tick,
 ) -> Tuple[np.ndarray, np.ndarray]:
     """
     Build (or load cached) compact visual timeline of HR sampled every `step_sec`.
@@ -375,13 +466,12 @@ def _build_or_load_hr_index(
         stream.codec_context.thread_type = "AUTO"
         tb = float(stream.time_base)
 
-        # Chunked sequential reads of 20s spaced evenly? Wait: we want complete coverage every `step_sec`!
-        # Decoding sequentially vs seeking: for step_sec=2.0s, seeking every 2s does N/2 seeks;
-        # seeking every 12s and decoding 12s sequentially amortizes HDD seek cost by 6x!
+        # Read 16 s at a time: one disk seek covers several samples
         chunk_sec = 16.0
         cur = hr_start
         total_span = max(1.0, hr_end - hr_start)
         while cur < hr_end:
+            tick()
             c_end = min(hr_end, cur + chunk_sec)
             container.seek(int(cur / tb), stream=stream, backward=True, any_frame=False)
             next_t = cur
@@ -423,6 +513,7 @@ def _blind_global_acquire(
     cfg: SyncConfig,
     cache_dir: Optional[Path],
     progress_cb: Optional[Callable[[str, float], None]] = None,
+    tick: Callable[[], None] = _no_tick,
 ) -> List[SyncAnchor]:
     """
     Zero-clock-assumption matcher:
@@ -432,7 +523,7 @@ def _blind_global_acquire(
     """
     hr_t, hr_d = _build_or_load_hr_index(
         hr_info, hr_transform, hr_start, hr_end,
-        cfg.blind_hr_index_step_sec, cache_dir, progress_cb=progress_cb,
+        cfg.blind_hr_index_step_sec, cache_dir, progress_cb=progress_cb, tick=tick,
     )
     if len(hr_t) < cfg.blind_burst_frames:
         return []
@@ -455,6 +546,7 @@ def _blind_global_acquire(
         s_hr = c_hr.streams.video[0]; s_hr.codec_context.thread_type = "AUTO"
 
         for b_idx, bt0 in enumerate(burst_starts):
+            tick()
             # Decode burst from LR
             c_lr.seek(int(bt0 / tb_lr), stream=s_lr, backward=True, any_frame=False)
             b_times, b_descs, b_lumas = [], [], []
@@ -517,7 +609,7 @@ def _blind_global_acquire(
                     step_sec=0.20,
                 )
                 if ncc >= cfg.min_anchor_ncc:
-                    anchors.append(SyncAnchor(b_times[mid], ht, ncc, method="blind"))
+                    anchors.append(SyncAnchor(b_times[mid], ht, ncc, method="blind", luma=b_lumas[mid]))
 
             if progress_cb:
                 progress_cb("Matching blind LR bursts", (b_idx + 1) / len(burst_starts))
@@ -531,66 +623,106 @@ def _blind_global_acquire(
 
 def _bisect_discontinuities(
     anchors: List[SyncAnchor],
-    lr_info: VideoInfo,
-    hr_info: VideoInfo,
+    lr_container: av.container.InputContainer,
+    lr_stream: av.video.stream.VideoStream,
     lr_transform: FrameTransform,
-    hr_transform: FrameTransform,
-    hr_start: float,
-    hr_end: float,
+    prober: _HrProber,
+    rate: float,
     cfg: SyncConfig,
+    tick: Callable[[], None] = _no_tick,
 ) -> List[SyncAnchor]:
     """
     Whenever two adjacent anchors disagree on offset by > bisect_jump_threshold_sec,
     recursively bisect between them to pinpoint the exact side-break / edit jump.
     """
-    if len(anchors) < 2:
-        return anchors
-
     anchors = sorted(anchors, key=lambda a: a.t_lr)
     extra: List[SyncAnchor] = []
 
-    with av.open(lr_info.path) as c_lr, av.open(hr_info.path) as c_hr:
-        s_lr = c_lr.streams.video[0]; s_lr.codec_context.thread_type = "AUTO"
-        s_hr = c_hr.streams.video[0]; s_hr.codec_context.thread_type = "AUTO"
-
-        # Estimate global baseline slope so PAL 4% linear drift doesn't trigger false bisections
-        dts = np.diff([a.t_lr for a in anchors])
-        dhs = np.diff([a.t_hr for a in anchors])
-        valid_sl = dts > 5.0
-        base_rate = float(np.median(dhs[valid_sl] / dts[valid_sl])) if valid_sl.any() else 1.0
-        base_rate = float(np.clip(base_rate, 0.94, 1.06))
-
-        def _bisect(a1: SyncAnchor, a2: SyncAnchor, depth: int):
-            if depth >= cfg.bisect_max_depth or (a2.t_lr - a1.t_lr) < 8.0:
-                return
-            expected_hr2 = a1.t_hr + base_rate * (a2.t_lr - a1.t_lr)
-            if abs(a2.t_hr - expected_hr2) <= cfg.bisect_jump_threshold_sec:
-                return
-
-            mid_lr = 0.5 * (a1.t_lr + a2.t_lr)
-            lt, lg = _grab_nonflat_luma(c_lr, s_lr, mid_lr, lr_transform)
+    def _probe(a1: SyncAnchor, a2: SyncAnchor) -> Optional[SyncAnchor]:
+        """Anchor somewhere inside the gap. Tries several spots: one blank or busy frame proves nothing."""
+        span = a2.t_lr - a1.t_lr
+        unsure = None
+        for frac in (0.5, 0.4, 0.6, 0.3, 0.7):
+            tick()
+            lt, lg = _grab_nonflat_luma(lr_container, lr_stream, a1.t_lr + frac * span, lr_transform)
             if lt is None or lg is None or lt <= a1.t_lr + 1.0 or lt >= a2.t_lr - 1.0:
-                return
+                continue
+            # Predictions from BOTH sides (left segment continuation and right segment continuation)
+            left = prober.near(lg, a1.t_hr + rate * (lt - a1.t_lr))
+            right = prober.near(lg, a2.t_hr - rate * (a2.t_lr - lt))
+            best = max(left, right, key=lambda r: r[1])
+            if best[1] < 0.95:
+                tick()
+                # Perhaps a third offset lives in between
+                for side in (left, right):
+                    w = prober.wide(lg, side[0], 4.0)
+                    if w[1] > best[1] + REPEAT_MARGIN:
+                        best = w
+            if best[1] < prober.min_ncc:
+                continue
+            found = SyncAnchor(lt, best[0], best[1], method="bisect", luma=lg)
+            if best in (left, right) and abs(left[1] - right[1]) < REPEAT_MARGIN:
+                # Fits both sides equally (held drawing): keep looking for a frame that can tell
+                if unsure is None or found.score > unsure.score:
+                    unsure = found
+                continue
+            return found
+        return unsure
 
-            # Try predictions from BOTH sides (left segment continuation and right segment continuation)
-            pred_left = a1.t_hr + base_rate * (lt - a1.t_lr)
-            pred_right = a2.t_hr - base_rate * (a2.t_lr - lt)
+    def _bisect(a1: SyncAnchor, a2: SyncAnchor, depth: int) -> None:
+        if depth <= 0 or (a2.t_lr - a1.t_lr) < 8.0:
+            return
+        if abs(a2.t_hr - a1.t_hr - rate * (a2.t_lr - a1.t_lr)) <= cfg.bisect_jump_threshold_sec:
+            return
+        mid = _probe(a1, a2)
+        if mid is None:
+            return
+        extra.append(mid)
+        _bisect(a1, mid, depth - 1)
+        _bisect(mid, a2, depth - 1)
 
-            ht_l, sc_l = _search_hr_window(c_hr, s_hr, lg, pred_left, 4.0, hr_transform, hr_start, hr_end, 0.25)
-            ht_r, sc_r = _search_hr_window(c_hr, s_hr, lg, pred_right, 4.0, hr_transform, hr_start, hr_end, 0.25)
-            ht, sc = (ht_l, sc_l) if sc_l >= sc_r else (ht_r, sc_r)
-            if sc < cfg.min_anchor_ncc:
-                return
-
-            mid_anchor = SyncAnchor(lt, ht, sc, method="bisect")
-            extra.append(mid_anchor)
-            _bisect(a1, mid_anchor, depth + 1)
-            _bisect(mid_anchor, a2, depth + 1)
-
-        for i in range(len(anchors) - 1):
-            _bisect(anchors[i], anchors[i + 1], 0)
+    for a1, a2 in zip(anchors, anchors[1:]):
+        # Enough halvings to get within 8 s whatever the gap, e.g. 6 min between probes on a film
+        need = math.ceil(math.log2(max(2.0, (a2.t_lr - a1.t_lr) / 8.0))) + 1
+        _bisect(a1, a2, max(cfg.bisect_max_depth, need))
 
     return sorted(anchors + extra, key=lambda a: a.t_lr)
+
+
+def _split_runs(anchors: List[SyncAnchor], rate: float, jump: float) -> List[List[SyncAnchor]]:
+    """Group anchors into continuous stretches, dropping brief detours inside a stretch."""
+    def _gap(a: SyncAnchor, b: SyncAnchor) -> float:
+        return abs(b.t_hr - a.t_hr - rate * (b.t_lr - a.t_lr))
+
+    runs: List[List[SyncAnchor]] = [[anchors[0]]]
+    for a in anchors[1:]:
+        if _gap(runs[-1][-1], a) <= jump:
+            runs[-1].append(a)
+        else:
+            runs.append([a])
+
+    i = 1
+    while i < len(runs) - 1:
+        before, after = runs[i - 1], runs[i + 1]
+        if len(runs[i]) <= 2 and _gap(before[-1], after[0]) <= jump:
+            runs[i - 1:i + 2] = [before + after]  # the two sides continue each other: strays, not an edit
+            i = max(1, i - 1)
+        else:
+            i += 1
+    return runs
+
+
+def _fit_run(run: List[SyncAnchor], rate: float) -> Tuple[float, float]:
+    """Line through one stretch. The rate is shared, unless this stretch clearly drifts from it."""
+    xs = np.array([a.t_lr for a in run], dtype=np.float64)
+    ys = np.array([a.t_hr for a in run], dtype=np.float64)
+    b = float(np.median(ys - rate * xs))
+    off = float(np.abs(ys - rate * xs - b).max())
+    if len(run) >= 3 and xs[-1] - xs[0] >= 60.0 and off > 0.15:
+        a2, b2 = np.polyfit(xs, ys, 1)
+        if 0.93 <= a2 <= 1.07 and float(np.abs(ys - a2 * xs - b2).max()) < 0.6 * off:
+            return float(a2), float(b2)
+    return rate, b
 
 
 def fit_piecewise_timemap(
@@ -602,79 +734,34 @@ def fit_piecewise_timemap(
 ) -> TimeMap:
     """
     Cluster verified anchors into piecewise-linear segments separated by discontinuities.
-    Removes isolated outlier anchors before fitting each segment.
+
+    `confidence` is how well anchors match, reduced when few were found or when they disagree
+    with the finished map, so a map stitched from conflicting anchors cannot claim 97%.
     """
     if not anchors:
         return TimeMap(segments=[], anchors=[], mode_used=mode_used, confidence=0.0)
 
     anchors = sorted(anchors, key=lambda a: a.t_lr)
+    rate = _base_rate(anchors)
+    runs = _split_runs(anchors, rate, jump_threshold_sec)
 
-    # Filter isolated gross outliers: an anchor whose offset disagrees wildly with BOTH neighbors
-    if len(anchors) >= 3:
-        cleaned = []
-        for i, a in enumerate(anchors):
-            offs = [anchors[j].offset for j in range(max(0, i - 2), min(len(anchors), i + 3)) if j != i]
-            # Allow large rate drift (up to 0.06 * dt) when checking neighbor agreement
-            ok = False
-            for j in range(max(0, i - 2), min(len(anchors), i + 3)):
-                if j == i:
-                    continue
-                dt = abs(a.t_lr - anchors[j].t_lr)
-                if abs(a.offset - anchors[j].offset) <= max(2.0, 0.06 * dt + 1.5):
-                    ok = True
-                    break
-            if ok:
-                cleaned.append(a)
-        if cleaned:
-            anchors = cleaned
-
-    # Estimate baseline rate across consecutive close anchors
-    if len(anchors) >= 2:
-        dts = np.diff([a.t_lr for a in anchors])
-        dhs = np.diff([a.t_hr for a in anchors])
-        valid = dts > 5.0
-        base_rate = float(np.median(dhs[valid] / dts[valid])) if valid.any() else 1.0
-        base_rate = float(np.clip(base_rate, 0.94, 1.06))
-    else:
-        base_rate = 1.0
-
-    # Group into continuous runs separated by jumps > jump_threshold_sec
-    runs: List[List[SyncAnchor]] = [[anchors[0]]]
-    for a in anchors[1:]:
-        prev = runs[-1][-1]
-        pred_hr = prev.t_hr + base_rate * (a.t_lr - prev.t_lr)
-        if abs(a.t_hr - pred_hr) <= jump_threshold_sec:
-            runs[-1].append(a)
-        else:
-            runs.append([a])
-
-    # Fit linear model per run
     segments: List[SyncSegment] = []
     for idx, run in enumerate(runs):
-        xs = np.array([a.t_lr for a in run], dtype=np.float64)
-        ys = np.array([a.t_hr for a in run], dtype=np.float64)
-        if len(run) >= 2 and (xs[-1] - xs[0]) >= 15.0:
-            a_coef, b_coef = np.polyfit(xs, ys, 1)
-            if not (0.93 <= a_coef <= 1.07):
-                a_coef = base_rate
-                b_coef = float(np.median(ys - a_coef * xs))
-        else:
-            a_coef = base_rate
-            b_coef = float(np.median(ys - a_coef * xs))
-
-        seg_lo = lr_start if idx == 0 else 0.5 * (runs[idx - 1][-1].t_lr + run[0].t_lr)
-        seg_hi = lr_end if idx == len(runs) - 1 else 0.5 * (run[-1].t_lr + runs[idx + 1][0].t_lr)
+        a_coef, b_coef = _fit_run(run, rate)
         segments.append(SyncSegment(
-            lr_start=float(seg_lo),
-            lr_end=float(seg_hi),
-            a=float(a_coef),
-            b=float(b_coef),
+            lr_start=float(lr_start if idx == 0 else 0.5 * (runs[idx - 1][-1].t_lr + run[0].t_lr)),
+            lr_end=float(lr_end if idx == len(runs) - 1 else 0.5 * (run[-1].t_lr + runs[idx + 1][0].t_lr)),
+            a=a_coef,
+            b=b_coef,
             n_anchors=len(run),
             mean_score=float(np.mean([a.score for a in run])),
         ))
 
-    conf = float(np.mean([a.score for a in anchors])) * min(1.0, len(anchors) / 6.0)
-    return TimeMap(segments=segments, anchors=anchors, mode_used=mode_used, confidence=conf)
+    used = [a for run in runs for a in run]
+    tmap = TimeMap(segments=segments, anchors=used, mode_used=mode_used)
+    agree = float(np.mean([abs(tmap.lr_to_hr(a.t_lr) - a.t_hr) <= 0.25 for a in anchors]))
+    tmap.confidence = float(np.mean([a.score for a in used])) * min(1.0, len(used) / 6.0) * agree
+    return tmap
 
 
 # ============================================================================
@@ -764,6 +851,7 @@ def solve_mutual_fov(
     hr_start: float,
     hr_end: float,
     n_samples: int = 12,
+    tick: Callable[[], None] = _no_tick,
 ) -> Tuple[Optional[Rect], Optional[Rect], float, float, float, int, str]:
     """
     Sample synced high-detail pairs using `time_map`, pool ORB+SIFT matches,
@@ -794,19 +882,18 @@ def solve_mutual_fov(
         for lt_req, ht_est in sample_ts:
             if used >= n_samples:
                 break
+            tick()
             if ht_est < hr_start or ht_est > hr_end:
                 continue
             # Grab LR frame
             c_lr.seek(int(max(0.0, lt_req) / tb_lr), stream=s_lr, backward=True, any_frame=False)
             lr_y = None
-            lt_actual = lt_req
             for f in c_lr.decode(s_lr):
                 if f.pts is None:
                     continue
                 ft = float(f.pts * tb_lr)
                 if ft >= lt_req - 0.08:
                     lr_y = lr_transform.apply(extract_luma_plane(f))
-                    lt_actual = ft
                     break
             if lr_y is None or float(cv2.Laplacian(lr_y, cv2.CV_64F).var()) < 10.0:
                 continue
@@ -864,8 +951,12 @@ def solve_mutual_fov(
 
     n_in = int(inliers.sum())
     # Axis-aligned independent scale + translation (captures PAR / anamorphic cleanly)
-    M_diag = np.array([[M[0, 0], 0.0, M[0, 2]], [0.0, M[1, 1], M[1, 2]]], dtype=np.float64)
-    sx, sy = float(M_diag[0, 0]), float(M_diag[1, 1])
+    # The shift is re-measured for it: RANSAC's own shift belongs to the tilt that is dropped here.
+    sx, sy = float(M[0, 0]), float(M[1, 1])
+    hit = inliers.ravel() > 0
+    tx = float(np.median(lr_all[hit, 0] - sx * hr_all[hit, 0]))
+    ty = float(np.median(lr_all[hit, 1] - sy * hr_all[hit, 1]))
+    M_diag = np.array([[sx, 0.0, tx], [0.0, sy, ty]], dtype=np.float64)
 
     lr_crop, hr_crop, overlap = _compute_mutual_fov_crops(M_diag, lr_w, lr_h, hr_w, hr_h)
     lr_ret = None if lr_crop.is_full(lr_w, lr_h, 0.012) else lr_crop
@@ -889,10 +980,15 @@ def analyze_sync(
     offset_hint: Optional[float] = None,
     cache_dir: Optional[Path] = None,
     progress_cb: Optional[Callable[[str, float], None]] = None,
+    cancel_check: Optional[Callable[[], bool]] = None,
 ) -> SyncSolution:
     """
     Full pre-flight temporal + spatial sync analysis for a video pair.
     """
+    def tick() -> None:
+        if cancel_check and cancel_check():
+            raise JobCancelled()
+
     sol = SyncSolution()
     ls = lr_start if lr_start is not None else 0.0
     le = lr_end if lr_end is not None else lr_info.duration
@@ -932,7 +1028,10 @@ def analyze_sync(
             s_lr = c_lr.streams.video[0]; s_lr.codec_context.thread_type = "AUTO"
             s_hr = c_hr.streams.video[0]; s_hr.codec_context.thread_type = "AUTO"
 
+            prober = _HrProber(c_hr, s_hr, hr_tf, hs, he, sync_cfg.min_anchor_ncc)
+
             for i, req_t in enumerate(probe_ts):
+                tick()
                 lt, lg = _grab_nonflat_luma(c_lr, s_lr, float(req_t), lr_tf)
                 if lt is None or lg is None:
                     continue
@@ -944,21 +1043,14 @@ def analyze_sync(
                     frac = (lt - ls) / span_lr
                     center = hs + frac * span_hr
 
-                ht, sc = _search_hr_window(
-                    c_hr, s_hr, lg, center, sync_cfg.fast_search_window_sec,
-                    hr_tf, hs, he, step_sec=0.25,
-                )
+                ht, sc = prober.wide(lg, center, sync_cfg.fast_search_window_sec)
                 # Expand window once if fast window missed
                 if sc < sync_cfg.min_anchor_ncc:
-                    ht2, sc2 = _search_hr_window(
-                        c_hr, s_hr, lg, center, sync_cfg.expanded_search_window_sec,
-                        hr_tf, hs, he, step_sec=0.40,
-                    )
-                    if sc2 > sc:
-                        ht, sc = ht2, sc2
+                    wider = prober.wide(lg, center, sync_cfg.expanded_search_window_sec, step=0.40)
+                    ht, sc = max((ht, sc), wider, key=lambda r: r[1])
 
                 if sc >= sync_cfg.min_anchor_ncc:
-                    anchors.append(SyncAnchor(lt, ht, sc, method="fast"))
+                    anchors.append(SyncAnchor(lt, ht, sc, method="fast", luma=lg))
                     rolling_off = ht - lt
                     have_rolling = True
 
@@ -978,6 +1070,7 @@ def analyze_sync(
             lr_info, hr_info, lr_tf, hr_tf, ls, le, hs, he,
             sync_cfg, cache_dir,
             progress_cb=(lambda m, p: progress_cb(m, 0.50 + 0.25 * p)) if progress_cb else None,
+            tick=tick,
         )
         sol.messages.append(f"Blind burst sync found {len(blind_anchors)} anchors")
         if len(blind_anchors) > len(anchors):
@@ -990,8 +1083,16 @@ def analyze_sync(
     # 4. Layer 1C: Bisect discontinuities (side breaks, commercials, cuts)
     if progress_cb:
         progress_cb("Bisecting edit & side-break discontinuities", 0.78)
+    anchors.sort(key=lambda a: a.t_lr)
     before_n = len(anchors)
-    anchors = _bisect_discontinuities(anchors, lr_info, hr_info, lr_tf, hr_tf, hs, he, sync_cfg)
+    with av.open(lr_info.path) as c_lr, av.open(hr_info.path) as c_hr:
+        s_lr = c_lr.streams.video[0]; s_lr.codec_context.thread_type = "AUTO"
+        s_hr = c_hr.streams.video[0]; s_hr.codec_context.thread_type = "AUTO"
+        prober = _HrProber(c_hr, s_hr, hr_tf, hs, he, sync_cfg.min_anchor_ncc)
+        _settle_repeats(anchors, prober, _base_rate(anchors), tick)
+        rate = _base_rate(anchors)
+        anchors = _bisect_discontinuities(anchors, c_lr, s_lr, lr_tf, prober, rate, sync_cfg, tick)
+        _settle_repeats(anchors, prober, rate, tick)
     if len(anchors) > before_n:
         sol.messages.append(f"Discontinuity bisection added {len(anchors) - before_n} boundary anchors")
 
@@ -1009,7 +1110,7 @@ def analyze_sync(
             progress_cb("Solving spatial mutual-FOV registration", 0.86)
         lr_fov, hr_fov, sx, sy, ov, n_in, method = solve_mutual_fov(
             lr_info, hr_info, lr_tf, hr_tf, sol.time_map,
-            ls, le, hs, he, n_samples=sync_cfg.spatial_samples,
+            ls, le, hs, he, n_samples=sync_cfg.spatial_samples, tick=tick,
         )
         sol.lr_fov_crop = lr_fov
         sol.hr_fov_crop = hr_fov
@@ -1026,7 +1127,9 @@ def analyze_sync(
         if hr_fov:
             sol.messages.append(f"  HR mutual-FOV crop: {hr_fov.width}x{hr_fov.height} @ ({hr_fov.left},{hr_fov.top})")
 
-    sol.ok = len(sol.time_map.segments) > 0 and sol.time_map.confidence >= 0.35
+    used = sol.time_map.anchors
+    strength = float(np.mean([a.score for a in used])) * min(1.0, len(used) / 6.0)
+    sol.ok = strength >= 0.35 and sol.time_map.confidence >= 0.15
     if progress_cb:
         progress_cb("Sync analysis complete", 1.0)
     return sol

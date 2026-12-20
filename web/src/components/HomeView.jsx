@@ -90,15 +90,19 @@ export default function HomeView({ currentDir, presets, jobDir, onOpened, onCont
               {projects.map((p) => {
                 const isOpen = samePath(p.path, currentDir);
                 return (
-                  <button key={p.path} disabled={busy} className={isOpen ? "current" : ""} onClick={() => open(p.path)}>
+                  <button key={p.path} disabled={busy} className={isOpen ? "current" : ""} title={p.path} onClick={() => open(p.path)}>
                     <h3>{p.name}</h3>
-                    <span className="dim small ellipsis" style={{ width: "100%" }}>
-                      {p.pair_names.length ? p.pair_names.join(", ") : "No videos yet"}
-                    </span>
+                    {p.error ? (
+                      <span className="small" style={{ color: "var(--red-ink)", overflowWrap: "anywhere" }}>{p.error}</span>
+                    ) : (
+                      <span className="dim small ellipsis" style={{ width: "100%" }}>
+                        {p.pair_names.length ? p.pair_names.join(", ") : "No videos yet"}
+                      </span>
+                    )}
                     <span className="row wrap" style={{ gap: 6, marginTop: "auto", paddingTop: 12 }}>
                       {samePath(p.path, jobDir) && <span className="tag warn">Running</span>}
                       {isOpen && <span className="tag">Open now</span>}
-                      <span className="tag" style={{ background: "#fff" }}>{plural(p.pair_count, "video")}</span>
+                      {!p.error && <span className="tag" style={{ background: "#fff" }}>{plural(p.pair_count, "video")}</span>}
                       {p.kept_count > 0 && <span className="tag ok">{plural(p.kept_count, "frame")} kept</span>}
                     </span>
                   </button>

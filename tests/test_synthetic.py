@@ -22,7 +22,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from framealigner.aligner import align_pair
 from framealigner.color import apply_color_variant
 from framealigner.config import AlignConfig, ColorConfig, CurationConfig, QCConfig, SamplingConfig
-from framealigner.curation import compute_quality_metrics, export_dataset, greedy_nms_tiles, rank_pool_pareto
+from framealigner.curation import ExportSource, export_dataset
 from framealigner.qc import evaluate_pair_qc
 from framealigner.sampler import _ClockTracker, match_lr_in_hr_window
 from framealigner.sync import SyncAnchor, fit_piecewise_timemap
@@ -228,9 +228,9 @@ def test_curation_rank_tile_export():
         ep_dir = tmp / "ep1"
         (ep_dir / "LR").mkdir(parents=True)
         (ep_dir / "HR").mkdir(parents=True)
-        for i in range(6):
+        for i in range(7):
             hr = _make_rich_cel_frame(1024, 576, seed=100 + i)
-            if i >= 4:
+            if i >= 5:
                 # Make last 2 intentionally blurry so Pareto ranking drops them
                 hr = cv2.GaussianBlur(hr, (0, 0), 2.5)
             lr = cv2.resize(hr, (512, 288), interpolation=cv2.INTER_AREA)
@@ -249,12 +249,12 @@ def test_curation_rank_tile_export():
             tile_max_per_image=3,
             tile_global_percentile=0.0,
             create_validation_set=True,
-            val_size=2,
+            val_size=1,
         )
-        res = export_dataset([("ep1", ep_dir)], out, scale=2, cfg=cur_cfg)
-        assert res.total_source_pairs == 6
-        assert res.kept_after_ranking == 4
-        assert res.val_pairs == 2
+        res = export_dataset([ExportSource("ep1", ep_dir)], out, cur_cfg)
+        assert res.scale == 2 and res.total_source_pairs == 7
+        assert res.kept_after_ranking == 5
+        assert res.val_pairs == 1 and res.train_pairs == 4
         assert res.tiles_created >= 8
         assert Path(res.manifest_path).exists()
         # Check every LR tile is exactly 128x128 and HR tile 256x256
@@ -262,18 +262,6 @@ def test_curation_rank_tile_export():
             im_l = cv2.imread(str(t))
             im_h = cv2.imread(str(out / "TILES" / "HR" / t.name))
             assert im_l.shape[:2] == (128, 128) and im_h.shape[:2] == (256, 256)
-        print(f"[PASS] Curation (Pareto rank + Sharpness-NMS tiling + VAL split): kept {res.kept_after_ranking}/6, tiles={res.tiles_created}, val={res.val_pairs}")
+        print(f"[PASS] Curation (Pareto rank + Sharpness-NMS tiling + VAL split): kept {res.kept_after_ranking}/7, tiles={res.tiles_created}, val={res.val_pairs}")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
-
-
-if __name__ == "__main__":
-    test_phash_and_max_rect()
-    test_piecewise_timemap()
-    test_aligner_subpixel_and_degradation_preservation()
-    test_aligner_tilt_keeps_hr_in_place()
-    test_matcher_prefers_timely_repeat()
-    test_qc_ghost_and_artifacts()
-    test_coupled_color_regrade()
-    test_curation_rank_tile_export()
-    print("\nALL SYNTHETIC ENGINE TESTS PASSED!")

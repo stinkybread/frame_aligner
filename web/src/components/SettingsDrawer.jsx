@@ -50,7 +50,8 @@ const GROUPS = [
     num("align", "min_lr_height", "Smallest LR height (px)", 16, 8192, 8),
     num("qc", "ghost_strong_alpha", "Ghost strength to quarantine", 0.08, 0.6, 0.02),
     num("qc", "ghost_blur_sigma", "Ghost noise blur", 0.5, 3, 0.1),
-    num("qc", "ghost_color_share_thr", "Colour blend cutoff", 0.02, 0.3, 0.01),
+    tog("qc", "ghost_check_color_consistency", "Colour blend check", "Also looks for blends of equal brightness, which the ghost check can miss"),
+    num("qc", "ghost_color_share_thr", "Colour blend cutoff", 0.02, 0.3, 0.01, { when: (c) => c.qc.ghost_check_color_consistency }),
   ]],
 ];
 

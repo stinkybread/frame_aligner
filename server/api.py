@@ -6,58 +6,76 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import logging
 import os
 import subprocess
 import sys
+import time
+from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import List, Optional
+from typing import Callable, List, Literal, Optional
 
 import av
 import cv2
 import numpy as np
 from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
-from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from framealigner import __version__
 from framealigner.color import apply_color_variant
 from framealigner.config import ColorConfig, PipelineConfig, get_presets
-from framealigner.curation import export_dataset
+from framealigner.curation import free_export_dir
 from framealigner.pipeline import (
-    ProjectWorkspace,
-    _norm_path_key,
+    export_project,
     get_sync_preview_bundle,
-    list_known_projects,
-    register_recent_project,
     render_aligned_view,
     render_sync_preview,
     run_align_for_pair,
     run_sync_for_pair,
+)
+from framealigner.utils import JobCancelled, encode_jpeg_bytes, imread_bgr
+from framealigner.video import probe_video
+from framealigner.workspace import (
+    ProjectFileError,
+    ProjectWorkspace,
+    count_records,
+    is_plain_name,
+    list_known_projects,
+    norm_path_key,
+    register_recent_project,
     scan_video_folders,
 )
-from framealigner.utils import encode_jpeg_bytes, imread_bgr
-from framealigner.video import probe_video
 
+from .access import LocalOnly
 from .runner import JobRunner
 
-
-app = FastAPI(title="FrameAligner Studio API", version=__version__)
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
 
 runner = JobRunner()
 WEB_DIST = Path(__file__).resolve().parent.parent / "web" / "dist"
 
 
-@app.on_event("startup")
-async def _on_startup():
+@asynccontextmanager
+async def _lifespan(_app):
     runner.attach_loop(asyncio.get_running_loop())
+    yield
+
+
+app = FastAPI(title="FrameAligner Studio API", version=__version__, lifespan=_lifespan)
+app.add_middleware(LocalOnly)
+log = logging.getLogger("framealigner")
+
+
+@app.exception_handler(ProjectFileError)
+def _project_file_error(_request, exc: ProjectFileError):
+    return JSONResponse({"detail": str(exc)}, status_code=422)
+
+
+@app.exception_handler(Exception)
+def _unexpected_error(_request, exc: Exception):
+    log.exception("Request failed", exc_info=exc)
+    return JSONResponse({"detail": f"{type(exc).__name__}: {exc}"}, status_code=500)
 
 
 # ============================================================================
@@ -110,7 +128,7 @@ class LiveColorPreviewRequest(BaseModel):
     output_dir: str
     pair_name: str
     filename: str
-    variant: str = "LR_HRColor"
+    variant: Literal["LR_HRColor", "HR_LRColor"] = "LR_HRColor"
     color: ColorConfig
 
 
@@ -198,7 +216,7 @@ def detect_sibling(req: DetectSiblingRequest):
         return {"sibling": ""}
     for name in want:
         cand = parent / name
-        if cand.is_dir() and _norm_path_key(cand) != _norm_path_key(p):
+        if cand.is_dir() and norm_path_key(cand) != norm_path_key(p):
             return {"sibling": str(cand)}
     return {"sibling": ""}
 
@@ -211,10 +229,10 @@ def scan_folders(req: ScanFoldersRequest):
     if not hr_p.is_dir():
         raise HTTPException(status_code=400, detail=f"HR folder does not exist: {req.hr_folder}")
     try:
-        pairs = scan_video_folders(lr_p, hr_p)
+        pairs, unmatched = scan_video_folders(lr_p, hr_p)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
-    return {"pairs": [p.model_dump() for p in pairs]}
+    return {"pairs": [p.model_dump() for p in pairs], "unmatched": unmatched}
 
 
 @app.post("/api/probe-video")
@@ -230,22 +248,40 @@ def api_probe_video(req: PathRequest):
 # PROJECT PERSISTENCE & REGISTRY
 # ============================================================================
 
-def _build_project_payload(ws: ProjectWorkspace, cfg: PipelineConfig) -> dict:
-    sync_map = {}
-    records_summary = {}
+def _open(output_dir: str) -> tuple[ProjectWorkspace, PipelineConfig]:
+    """The project at this path. Never creates anything; 404 if there is none."""
+    ws = ProjectWorkspace(output_dir)
+    cfg = ws.load_config() if output_dir.strip() else None
+    if cfg is None:
+        raise HTTPException(status_code=404, detail=f"There is no FrameAligner project in {output_dir or 'that folder'}.")
+    cfg.output_dir = str(ws.root)
+    return ws, cfg
+
+
+def _find_pair(cfg: PipelineConfig, pair_id: str):
+    pair = next((p for p in cfg.pairs if p.id == pair_id), None)
+    if pair is None:
+        raise HTTPException(status_code=404, detail="That video isn't in the project any more.")
+    return pair
+
+
+def _check_frame_name(filename: str) -> None:
+    if not is_plain_name(filename):
+        raise HTTPException(status_code=400, detail="That isn't a valid frame name.")
+
+
+def _sync_map(ws: ProjectWorkspace, cfg: PipelineConfig) -> dict:
+    found = ((p.id, ws.load_sync(p, cfg)) for p in cfg.pairs)
+    return {pid: data for pid, data in found if data}
+
+
+def _build_project_payload(ws: ProjectWorkspace, cfg: PipelineConfig, notice: str = "") -> dict:
+    summary = {}
     for p in cfg.pairs:
-        s = ws.load_pair_sync(p)
-        if s:
-            sync_map[p.id] = s
         recs = ws.load_records(p.name)
         if recs:
-            records_summary[p.name] = {
-                "total": len(recs),
-                "kept": sum(1 for r in recs if r.get("status") == "kept"),
-                "quarantined": sum(1 for r in recs if r.get("status") == "quarantined"),
-                "failed": sum(1 for r in recs if r.get("status") == "align_failed"),
-            }
-    return {"config": cfg.model_dump(), "sync": sync_map, "records_summary": records_summary}
+            summary[p.name] = count_records(recs)
+    return {"config": cfg.model_dump(), "sync": _sync_map(ws, cfg), "records_summary": summary, "notice": notice}
 
 
 @app.get("/api/projects")
@@ -256,12 +292,14 @@ def api_list_projects():
 @app.post("/api/projects/create")
 def api_create_project(req: CreateProjectRequest):
     clean_name = "".join(c if (c.isalnum() or c in " ._-") else "_" for c in req.name).strip()
-    if not clean_name:
+    if not clean_name.strip(". "):
         raise HTTPException(status_code=400, detail="Project name cannot be empty.")
+    if not req.base_dir.strip():
+        raise HTTPException(status_code=400, detail="Choose where to save the project.")
     base = Path(req.base_dir.strip())
     proj_dir = base / clean_name
     ws = ProjectWorkspace(proj_dir)
-    if ws.config_path.exists():
+    if ws.exists():
         raise HTTPException(status_code=409, detail=f"Project already exists at {proj_dir}. Open it instead or pick a new name.")
 
     preset_map = get_presets()
@@ -270,48 +308,42 @@ def api_create_project(req: CreateProjectRequest):
     else:
         cfg = PipelineConfig()
     cfg.project_name = clean_name
-    cfg.output_dir = str(proj_dir)
     cfg.pairs = []
-    ws.save_config(cfg)
+    try:
+        ws.save_config(cfg)
+    except OSError as exc:
+        raise HTTPException(status_code=400, detail=f"Could not create {proj_dir}: {exc.strerror or exc}")
     register_recent_project(proj_dir, base_dir=base)
     return _build_project_payload(ws, cfg)
 
 
 @app.post("/api/project/load")
 def load_project(req: PathRequest):
-    ws = ProjectWorkspace(req.path)
-    cfg = ws.load_config()
-    if cfg is None:
-        cfg = PipelineConfig(project_name=Path(req.path).name or "Project", output_dir=str(ws.root))
-        ws.save_config(cfg)
+    if not ProjectWorkspace(req.path).exists():
+        raise HTTPException(
+            status_code=404,
+            detail=f"{req.path} isn't a FrameAligner project. Open a folder that has project.json in it, or create a new project.",
+        )
+    ws, cfg = _open(req.path)
+    notice = ""
+    if ws.config_is_damaged():
+        notice = "project.json was damaged, so the copy from the save before it was opened. Check that your latest changes are there."
     register_recent_project(ws.root)
-    return _build_project_payload(ws, cfg)
+    return _build_project_payload(ws, cfg, notice)
 
 
 @app.post("/api/project/save")
 def save_project(cfg: PipelineConfig):
-    if not cfg.output_dir:
-        raise HTTPException(status_code=400, detail="output_dir is required")
-    ws = ProjectWorkspace(cfg.output_dir)
+    """Save settings. Returns the syncs that still fit them."""
+    ws, _ = _open(cfg.output_dir)
+    at = time.time()
     ws.save_config(cfg)
-    register_recent_project(ws.root)
-    return {"ok": True, "path": str(ws.config_path)}
+    return {"ok": True, "sync": _sync_map(ws, cfg), "at": at}
 
 
 # ============================================================================
 # BACKGROUND JOBS (SYNC / RUN / EXPORT / CANCEL)
 # ============================================================================
-
-def _validate_targets_before_job(targets):
-    for p in targets:
-        if not p.lr_path or not p.hr_path:
-            raise HTTPException(status_code=400, detail=f"Pair '{p.name}' is missing LR or HR path.")
-        if _norm_path_key(p.lr_path) == _norm_path_key(p.hr_path):
-            raise HTTPException(
-                status_code=400,
-                detail=f"Pair '{p.name}' has LR and HR set to the exact same file ({p.lr_path})! Select separate LR and HR folders/files first.",
-            )
-
 
 def _scaled_emit(emit, lo: float, hi: float, prefix: str = ""):
     """Map one step's own 0..1 progress onto the [lo, hi] slice of the whole job."""
@@ -330,17 +362,17 @@ def _scaled_emit(emit, lo: float, hi: float, prefix: str = ""):
 def _sync_targets(ws, targets, cfg, emit, is_cancelled, reuse_cached=False):
     """
     Sync every target in order. A pair that fails is logged and skipped so it
-    never stops the rest of the batch. Returns (synced_pairs, failed).
+    never stops the rest of the batch. Returns (synced_pairs, failed, stopped).
     """
     synced, failed = [], []
     n = len(targets)
     for i, pair in enumerate(targets):
         if is_cancelled():
-            break
+            return synced, failed, True
         tag = f"[{i+1}/{n}]"
         if reuse_cached:
-            cached = ws.load_pair_sync(pair)
-            if cached and cached.get("solution", {}).get("ok"):
+            cached = ws.load_sync(pair, cfg)
+            if cached and cached["solution"].get("ok"):
                 emit({"type": "log", "message": f"{tag} {pair.name}: already synced, reusing it"})
                 synced.append(pair)
                 emit({"type": "pair_state", "pair_id": pair.id, "state": "synced"})
@@ -351,10 +383,12 @@ def _sync_targets(ws, targets, cfg, emit, is_cancelled, reuse_cached=False):
         pair_emit = _scaled_emit(emit, i / n, (i + 1) / n, prefix=f"Sync {i+1}/{n} - {pair.name}: ")
         pair_emit({"type": "progress", "pair_id": pair.id, "stage": "sync", "message": "Probing", "progress": 0.0})
         try:
-            res = run_sync_for_pair(ws, pair, cfg, emit=pair_emit)
+            res = run_sync_for_pair(ws, pair, cfg, cancel_check=is_cancelled, emit=pair_emit)
             sol = res["solution"]
             error = None if sol.get("ok") else ((sol.get("messages") or ["no reliable match"])[-1])
             emit({"type": "sync_ready", "pair_id": pair.id, "data": res})
+        except JobCancelled:
+            return synced, failed, True
         except Exception as exc:
             error = str(exc) or type(exc).__name__
         if error is None:
@@ -364,25 +398,25 @@ def _sync_targets(ws, targets, cfg, emit, is_cancelled, reuse_cached=False):
             emit({"type": "pair_state", "pair_id": pair.id, "state": "failed", "error": error})
             failed.append({"pair_id": pair.id, "name": pair.name, "step": "sync", "error": error})
             emit({"type": "log", "level": "error", "message": f"{tag} Sync failed for {pair.name}, skipping it: {error}"})
-    return synced, failed
+    return synced, failed, False
 
 
 def _align_targets(ws, targets, cfg, emit, is_cancelled):
     """
     Align every target in order. A video that fails is logged and skipped so it
-    never stops the rest of the batch. Returns (summaries, failed).
+    never stops the rest of the batch. Returns (summaries, failed, stopped).
     """
     summaries, failed = [], []
     n = len(targets)
     for i, pair in enumerate(targets):
         if is_cancelled():
-            break
+            return summaries, failed, True
         tag = f"[{i+1}/{n}]"
         emit({"type": "log", "message": f"{tag} Running alignment pipeline on {pair.name}..."})
         emit({"type": "pair_state", "pair_id": pair.id, "state": "aligning"})
         video_emit = _scaled_emit(emit, i / n, (i + 1) / n, prefix=f"Align {i+1}/{n} - ")
-        cached = ws.load_pair_sync(pair)
-        if cached and cached.get("solution", {}).get("ok"):
+        cached = ws.load_sync(pair, cfg)
+        if cached and cached["solution"].get("ok"):
             pair_emit = video_emit
         else:
             # This video still needs syncing: give that the first slice so progress never runs backwards
@@ -394,175 +428,147 @@ def _align_targets(ws, targets, cfg, emit, is_cancelled):
         video_emit({"type": "progress", "pair_id": pair.id, "stage": "process", "message": pair.name, "progress": 0.0})
         try:
             summary = run_align_for_pair(ws, pair, cfg, cancel_check=is_cancelled, emit=pair_emit)
+        except JobCancelled:
+            return summaries, failed, True
         except Exception as exc:
             error = str(exc) or type(exc).__name__
             failed.append({"pair_id": pair.id, "name": pair.name, "step": "align", "error": error})
             emit({"type": "pair_state", "pair_id": pair.id, "state": "failed", "error": error})
             emit({"type": "log", "level": "error", "message": f"{tag} Alignment failed for {pair.name}, skipping it: {error}"})
             continue
-        summaries.append(summary)
-        if not is_cancelled():
-            emit({"type": "pair_state", "pair_id": pair.id, "state": "done", "counts": summary["counts"]})
+        # Counted from disk, so frames set aside by hand during the run are included
+        summaries.append({**summary, "records": count_records(ws.load_records(pair.name))})
+        if summary["stopped"]:
+            emit({"type": "log", "message": f"{tag} Stopped {pair.name}: {summary['counts']}"})
+            return summaries, failed, True
+        emit({"type": "pair_state", "pair_id": pair.id, "state": "done", "counts": summary["counts"]})
         emit({"type": "log", "message": f"{tag} Finished {pair.name}: {summary['counts']}"})
-    return summaries, failed
+    return summaries, failed, False
 
 
 def _failure_text(failed) -> str:
     return "; ".join(f"{f['name']}: {f['error']}" for f in failed)
 
 
-def _next_export_dir(root: Path) -> Path:
-    """First unused EXPORT_DATASET folder, so an automated run never mixes into an older export."""
-    cand = root / "EXPORT_DATASET"
-    k = 2
-    while cand.exists() and (not cand.is_dir() or any(cand.iterdir())):
-        cand = root / f"EXPORT_DATASET_{k}"
-        k += 1
-    return cand
+def _start_job(job_type: str, cfg: PipelineConfig, task: Callable, **info) -> dict:
+    if not runner.start(job_type, task, cfg.output_dir):
+        raise HTTPException(status_code=409, detail="Another job is already running")
+    return {"started": True, "job_type": job_type, **info}
+
+
+def _prepare(cfg: PipelineConfig, pair_ids: Optional[List[str]] = None) -> tuple[ProjectWorkspace, list]:
+    """Save the settings the job will use and pick its videos."""
+    ws, _ = _open(cfg.output_dir)
+    ws.save_config(cfg)
+    targets = [p for p in cfg.pairs if p.enabled and (pair_ids is None or p.id in pair_ids)]
+    if not targets:
+        raise HTTPException(status_code=400, detail="No enabled video pairs selected")
+    return ws, targets
+
+
+def _export(ws, cfg, pairs, wanted: Path, emit, is_cancelled) -> dict:
+    """Export into `wanted`, or the next free numbered folder if that already has files."""
+    path = free_export_dir(wanted)
+    emit({"type": "log", "message": f"Exporting to {path}"})
+
+    def _pcb(msg: str, frac: float):
+        emit({"type": "progress", "stage": "export", "message": msg, "progress": round(frac, 3)})
+
+    return export_project(ws, cfg, pairs, path, progress_cb=_pcb, cancel_check=is_cancelled).to_dict()
 
 
 @app.post("/api/jobs/sync")
 def start_sync_job(req: ProjectActionRequest):
     cfg = req.config
-    if not cfg.output_dir:
-        raise HTTPException(status_code=400, detail="output_dir is required")
-    project_dir = cfg.output_dir
-    ws = ProjectWorkspace(cfg.output_dir)
-    ws.save_config(cfg)
-
-    targets = [p for p in cfg.pairs if p.enabled and (req.pair_ids is None or p.id in req.pair_ids)]
-    if not targets:
-        raise HTTPException(status_code=400, detail="No enabled video pairs selected")
-    _validate_targets_before_job(targets)
+    ws, targets = _prepare(cfg, req.pair_ids)
 
     def _task(emit, is_cancelled):
-        synced, failed = _sync_targets(ws, targets, cfg, emit, is_cancelled)
-        return {"output_dir": project_dir, "synced": [p.id for p in synced], "failed": failed}
+        synced, failed, stopped = _sync_targets(ws, targets, cfg, emit, is_cancelled)
+        return {"output_dir": cfg.output_dir, "synced": [p.id for p in synced], "failed": failed, "stopped": stopped}
 
-    if not runner.start("sync", _task, project_dir):
-        raise HTTPException(status_code=409, detail="Another job is already running")
-    return {"started": True, "job_type": "sync", "count": len(targets)}
+    return _start_job("sync", cfg, _task, count=len(targets))
 
 
 @app.post("/api/jobs/run")
 def start_pipeline_job(req: ProjectActionRequest):
     cfg = req.config
-    if not cfg.output_dir:
-        raise HTTPException(status_code=400, detail="output_dir is required")
-    project_dir = cfg.output_dir
-    ws = ProjectWorkspace(cfg.output_dir)
-    ws.save_config(cfg)
-
-    targets = [p for p in cfg.pairs if p.enabled and (req.pair_ids is None or p.id in req.pair_ids)]
-    if not targets:
-        raise HTTPException(status_code=400, detail="No enabled video pairs selected")
-    _validate_targets_before_job(targets)
+    ws, targets = _prepare(cfg, req.pair_ids)
 
     def _task(emit, is_cancelled):
-        summaries, failed = _align_targets(ws, targets, cfg, emit, is_cancelled)
-        if failed and not summaries and not is_cancelled():
+        summaries, failed, stopped = _align_targets(ws, targets, cfg, emit, is_cancelled)
+        if failed and not summaries and not stopped:
             raise RuntimeError("No video could be aligned. " + _failure_text(failed))
-        return {"output_dir": project_dir, "pairs": summaries, "failed": failed}
+        return {"output_dir": cfg.output_dir, "pairs": summaries, "failed": failed, "stopped": stopped}
 
-    if not runner.start("align", _task, project_dir):
-        raise HTTPException(status_code=409, detail="Another job is already running")
-    return {"started": True, "job_type": "align", "count": len(targets)}
+    return _start_job("align", cfg, _task, count=len(targets))
 
 
 @app.post("/api/jobs/pipeline")
 def start_full_pipeline_job(req: ProjectActionRequest):
     """One-click run: sync -> align & QC -> curated export, using the project's settings."""
     cfg = req.config
-    if not cfg.output_dir:
-        raise HTTPException(status_code=400, detail="output_dir is required")
-    project_dir = cfg.output_dir
-    ws = ProjectWorkspace(cfg.output_dir)
-    ws.save_config(cfg)
-
-    targets = [p for p in cfg.pairs if p.enabled and (req.pair_ids is None or p.id in req.pair_ids)]
-    if not targets:
-        raise HTTPException(status_code=400, detail="No enabled video pairs selected")
-    _validate_targets_before_job(targets)
+    ws, targets = _prepare(cfg, req.pair_ids)
 
     # Share of the overall progress bar given to each step
     sync_end, align_end = 0.15, 0.90
 
     def _task(emit, is_cancelled):
-        result = {"output_dir": project_dir, "pairs": [], "failed": [], "export": None}
+        result = {"output_dir": cfg.output_dir, "pairs": [], "failed": [], "export": None, "stopped": False}
 
         # 1. Sync (pairs that already have a good sync are reused)
         emit({"type": "log", "message": f"Step 1/3: syncing {len(targets)} video(s)"})
-        synced, failed = _sync_targets(
+        synced, failed, stopped = _sync_targets(
             ws, targets, cfg, _scaled_emit(emit, 0.0, sync_end, "Step 1/3 - "), is_cancelled, reuse_cached=True,
         )
         result["failed"].extend(failed)
-        if is_cancelled():
-            return result
+        if stopped:
+            return {**result, "stopped": True}
         if not synced:
             raise RuntimeError("No video could be synced. " + _failure_text(failed))
 
         # 2. Align + QC + color variants
         emit({"type": "log", "message": f"Step 2/3: aligning {len(synced)} video(s)"})
-        summaries, failed = _align_targets(
+        summaries, failed, stopped = _align_targets(
             ws, synced, cfg, _scaled_emit(emit, sync_end, align_end, "Step 2/3 - "), is_cancelled,
         )
         result["pairs"] = summaries
         result["failed"].extend(failed)
-        if is_cancelled():
-            return result
-        aligned_dirs = [(x["pair_name"], ws.aligned_dir(x["pair_name"])) for x in summaries if x["counts"]["kept"] > 0]
-        if not aligned_dirs:
+        if stopped:
+            return {**result, "stopped": True}
+        aligned = {x["pair_id"] for x in summaries if x["records"]["kept"] > 0}
+        if not aligned:
             raise RuntimeError(
                 "Nothing to export: no frames were kept after alignment and QC. " + _failure_text(result["failed"])
             )
 
         # 3. Curate + export
-        export_path = _next_export_dir(ws.root)
-        emit({"type": "log", "message": f"Step 3/3: exporting to {export_path}"})
-        export_emit = _scaled_emit(emit, align_end, 1.0, "Step 3/3 - ")
-
-        def _pcb(msg: str, frac: float):
-            export_emit({"type": "progress", "stage": "export", "message": msg, "progress": frac})
-
-        result["export"] = export_dataset(
-            aligned_dirs, export_path, cfg.align.scale, cfg.curation, progress_cb=_pcb,
-        ).to_dict()
+        emit({"type": "log", "message": "Step 3/3: exporting"})
+        try:
+            result["export"] = _export(
+                ws, cfg, [p for p in synced if p.id in aligned], ws.root / "EXPORT_DATASET",
+                _scaled_emit(emit, align_end, 1.0, "Step 3/3 - "), is_cancelled,
+            )
+        except JobCancelled:
+            result["stopped"] = True
         return result
 
-    if not runner.start("pipeline", _task, project_dir):
-        raise HTTPException(status_code=409, detail="Another job is already running")
-    return {"started": True, "job_type": "pipeline", "count": len(targets)}
+    return _start_job("pipeline", cfg, _task, count=len(targets))
 
 
 @app.post("/api/jobs/export")
 def start_export_job(req: ExportRequest):
     cfg = req.config
-    if not cfg.output_dir:
-        raise HTTPException(status_code=400, detail="output_dir is required")
-    project_dir = cfg.output_dir
-    ws = ProjectWorkspace(cfg.output_dir)
-    ws.save_config(cfg)
-
-    export_path = Path(req.export_dir)
-    aligned_dirs = []
-    for p in cfg.pairs:
-        if p.enabled:
-            ad = ws.aligned_dir(p.name)
-            if (ad / "LR").is_dir() and any((ad / "LR").glob("*.png")):
-                aligned_dirs.append((p.name, ad))
-
-    if not aligned_dirs:
+    if not req.export_dir.strip():
+        raise HTTPException(status_code=400, detail="Choose a folder to export to.")
+    ws, targets = _prepare(cfg)
+    ready = [p for p in targets if ws.kept_records(p.name)]
+    if not ready:
         raise HTTPException(status_code=400, detail="No aligned pairs ready to export")
 
     def _task(emit, is_cancelled):
-        def _pcb(msg: str, frac: float):
-            emit({"type": "progress", "stage": "export", "message": msg, "progress": round(frac, 3)})
-        res = export_dataset(aligned_dirs, export_path, cfg.align.scale, cfg.curation, progress_cb=_pcb)
-        return res.to_dict()
+        return _export(ws, cfg, ready, Path(req.export_dir.strip()), emit, is_cancelled)
 
-    if not runner.start("export", _task, project_dir):
-        raise HTTPException(status_code=409, detail="Another job is already running")
-    return {"started": True, "job_type": "export"}
+    return _start_job("export", cfg, _task)
 
 
 @app.post("/api/jobs/cancel")
@@ -574,15 +580,6 @@ def cancel_job():
 # INSPECTION, PREVIEWS & QUARANTINE REVIEW
 # ============================================================================
 
-@app.get("/api/sync/{pair_id}")
-def get_sync(pair_id: str, output_dir: str = Query(...)):
-    ws = ProjectWorkspace(output_dir)
-    data = ws.load_sync(pair_id)
-    if not data:
-        raise HTTPException(status_code=404, detail="Sync not found for pair")
-    return data
-
-
 @app.get("/api/preview/sync-meta")
 def preview_sync_meta(
     output_dir: str = Query(...),
@@ -591,14 +588,8 @@ def preview_sync_meta(
     exact_match: bool = Query(True),
     apply_align: bool = Query(False),
 ):
-    ws = ProjectWorkspace(output_dir)
-    cfg = ws.load_config()
-    if cfg is None:
-        raise HTTPException(status_code=404, detail="Project not found")
-    pair = next((p for p in cfg.pairs if p.id == pair_id), None)
-    if pair is None:
-        raise HTTPException(status_code=404, detail="Pair not found")
-    bundle = get_sync_preview_bundle(ws, pair, cfg, t_lr, exact_match=exact_match, apply_align=apply_align)
+    ws, cfg = _open(output_dir)
+    bundle = get_sync_preview_bundle(ws, _find_pair(cfg, pair_id), cfg, t_lr, exact_match=exact_match, apply_align=apply_align)
     if not bundle:
         raise HTTPException(status_code=404, detail="Could not resolve sync preview")
     return bundle["meta"]
@@ -613,14 +604,8 @@ def preview_sync(
     exact_match: bool = Query(True),
     apply_align: bool = Query(False),
 ):
-    ws = ProjectWorkspace(output_dir)
-    cfg = ws.load_config()
-    if cfg is None:
-        raise HTTPException(status_code=404, detail="Project not found")
-    pair = next((p for p in cfg.pairs if p.id == pair_id), None)
-    if pair is None:
-        raise HTTPException(status_code=404, detail="Pair not found")
-    jpg = render_sync_preview(ws, pair, cfg, t_lr, mode=mode, exact_match=exact_match, apply_align=apply_align)
+    ws, cfg = _open(output_dir)
+    jpg = render_sync_preview(ws, _find_pair(cfg, pair_id), cfg, t_lr, mode=mode, exact_match=exact_match, apply_align=apply_align)
     if not jpg:
         raise HTTPException(status_code=404, detail="Could not render frame preview")
     return Response(content=jpg, media_type="image/jpeg")
@@ -628,7 +613,7 @@ def preview_sync(
 
 @app.get("/api/pairs/{pair_name}/records")
 def get_pair_records(pair_name: str, output_dir: str = Query(...)):
-    ws = ProjectWorkspace(output_dir)
+    ws, _ = _open(output_dir)
     return {"pair_name": pair_name, "records": ws.load_records(pair_name)}
 
 
@@ -637,11 +622,11 @@ def preview_aligned(
     output_dir: str = Query(...),
     pair_name: str = Query(...),
     filename: str = Query(...),
-    view: str = Query("lr"),
+    view: str = Query("lr", pattern="^(lr|hr|overlay|diff|ghost|variant:(LR_HRColor|HR_LRColor))$"),
     w: int = Query(0, ge=0, le=1920),   # optional thumbnail width
 ):
-    ws = ProjectWorkspace(output_dir)
-    cfg = ws.load_config()
+    _check_frame_name(filename)
+    ws, cfg = _open(output_dir)
     jpg = render_aligned_view(ws, pair_name, filename, view=view, cfg=cfg)
     if not jpg:
         raise HTTPException(status_code=404, detail="Frame preview not found")
@@ -656,10 +641,9 @@ def preview_aligned(
 @app.post("/api/preview/color-live")
 def preview_color_live(req: LiveColorPreviewRequest):
     """Compute live color variant preview + residual delta report without mutating files."""
-    ws = ProjectWorkspace(req.output_dir)
-    base = ws.aligned_dir(req.pair_name)
-    if not (base / "LR" / req.filename).exists():
-        base = ws.quarantine_dir(req.pair_name)
+    _check_frame_name(req.filename)
+    ws, _ = _open(req.output_dir)
+    base = ws.frame_dir(req.pair_name, req.filename)
     lr = imread_bgr(base / "LR" / req.filename)
     hr = imread_bgr(base / "HR" / req.filename)
     if lr is None or hr is None:
@@ -676,16 +660,18 @@ def preview_color_live(req: LiveColorPreviewRequest):
 
 @app.post("/api/pairs/{pair_name}/quarantine")
 def toggle_quarantine(pair_name: str, req: QuarantineRequest):
-    ws = ProjectWorkspace(req.output_dir)
-    ok = ws.move_pair_status(pair_name, req.filename, to_quarantine=req.quarantine)
-    return {"ok": ok, "status": "quarantined" if req.quarantine else "kept"}
+    _check_frame_name(req.filename)
+    ws, _ = _open(req.output_dir)
+    if not ws.set_quarantined(pair_name, [req.filename], req.quarantine):
+        where = "aligned" if req.quarantine else "quarantine"
+        raise HTTPException(status_code=404, detail=f"{req.filename} isn't in the {where} folder any more.")
+    return {"ok": True, "status": "quarantined" if req.quarantine else "kept"}
 
 
 @app.post("/api/pairs/{pair_name}/restore-all")
 def restore_all(pair_name: str, req: PathRequest):
-    ws = ProjectWorkspace(req.path)
-    n = ws.restore_all_quarantined(pair_name)
-    return {"restored": n}
+    ws, _ = _open(req.path)
+    return {"restored": len(ws.set_quarantined(pair_name, None, False))}
 
 
 # ============================================================================
@@ -718,7 +704,9 @@ if WEB_DIST.is_dir():
     def serve_spa(full_path: str):
         if full_path.startswith("api/"):
             raise HTTPException(status_code=404, detail="API route not found")
-        candidate = WEB_DIST / full_path
-        if full_path and candidate.is_file():
+        root = WEB_DIST.resolve()
+        candidate = (root / full_path).resolve()
+        if full_path and candidate.is_relative_to(root) and candidate.is_file():
             return FileResponse(str(candidate))
-        return FileResponse(str(WEB_DIST / "index.html"))
+        # Always re-checked, so a refresh after an update shows the new version
+        return FileResponse(str(root / "index.html"), headers={"Cache-Control": "no-cache"})

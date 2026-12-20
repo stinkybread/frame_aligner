@@ -6,7 +6,7 @@ Replaces SRDC9's 1,257-line config.py with structured JSON-serializable schemas.
 from __future__ import annotations
 
 from typing import Dict, List, Literal, Optional
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 
 class VideoPairSpec(BaseModel):
@@ -53,7 +53,7 @@ class SyncConfig(BaseModel):
     probe_count: int = 18                 # anchor probes across LR
     fast_search_window_sec: float = 30.0  # initial local window
     expanded_search_window_sec: float = 150.0
-    bisect_jump_threshold_sec: float = 1.20
+    bisect_jump_threshold_sec: float = 0.50
     bisect_max_depth: int = 4
     min_anchor_ncc: float = 0.65
 
@@ -136,7 +136,6 @@ class QCConfig(BaseModel):
 
     # Alignment artifact QC
     enable_artifact_qc: bool = True
-    max_black_border_ratio: float = 0.05
     black_border_threshold: int = 10
     edge_std_threshold: float = 4.0
 
@@ -188,6 +187,7 @@ class CurationConfig(BaseModel):
 
 class PipelineConfig(BaseModel):
     """Complete project configuration."""
+    settings_version: int = 2
     project_name: str = "Untitled Dataset"
     output_dir: str = ""
     pairs: List[VideoPairSpec] = Field(default_factory=list)
@@ -198,6 +198,16 @@ class PipelineConfig(BaseModel):
     qc: QCConfig = Field(default_factory=QCConfig)
     color: ColorConfig = Field(default_factory=ColorConfig)
     curation: CurationConfig = Field(default_factory=CurationConfig)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _upgrade(cls, data):
+        """Projects saved before version 2 move from the old default for edit jumps to the new one."""
+        if isinstance(data, dict) and data.get("sync") and data.get("settings_version", 1) < 2:
+            data = {**data, "settings_version": 2}
+            if isinstance(data["sync"], dict) and data["sync"].get("bisect_jump_threshold_sec") == 1.2:
+                data["sync"] = {**data["sync"], "bisect_jump_threshold_sec": 0.5}
+        return data
 
 
 def get_presets() -> Dict[str, dict]:
@@ -243,7 +253,7 @@ def get_presets() -> Dict[str, dict]:
             "description": "Forced bwdif deinterlacing on LR, strict blend & ghost quarantine, blind-capable sync for commercial breaks.",
             "config": PipelineConfig(
                 preprocess=PreprocessConfig(deinterlace_mode="lr", deinterlace_filter="bwdif", crop_black_borders=True),
-                sync=SyncConfig(mode="auto", bisect_jump_threshold_sec=0.5, enable_mutual_fov=True),
+                sync=SyncConfig(mode="auto", enable_mutual_fov=True),
                 sampling=SamplingConfig(mode="scene", scene_threshold=0.20, enable_live_blend_gate=True, live_blend_gain_threshold=1.15),
                 align=AlignConfig(scale=2, mode="warp_hr", geometric_model="scale_shift", enable_ecc_refine=True, flow_method="dis"),
                 qc=QCConfig(enable_ghost_check=True, ghost_quarantine=True, ghost_blur_sigma=1.4),

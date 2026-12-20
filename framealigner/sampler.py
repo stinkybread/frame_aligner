@@ -21,7 +21,7 @@ import cv2
 import numpy as np
 
 from .config import SamplingConfig
-from .sync import TimeMap
+from .sync import TimeMap, find_lr_frame_in_hr
 from .utils import compute_phash, hamming_distance_vec
 from .video import (
     BufferedFrame,
@@ -30,7 +30,7 @@ from .video import (
     SlidingVideoReader,
     VideoInfo,
     extract_luma_plane,
-    frame_to_bgr,
+    frame_seconds,
 )
 
 
@@ -116,6 +116,16 @@ def _prep_coarse(y: np.ndarray) -> np.ndarray:
     return cv2.GaussianBlur(g, (0, 0), 1.0)
 
 
+def _thumb(frame, kind: str, prep) -> np.ndarray:
+    """Matcher thumbnail of a buffered frame, computed once and kept with the frame."""
+    cache = getattr(frame, "small", None)
+    if cache is None:
+        return prep(frame.luma)
+    if kind not in cache:
+        cache[kind] = prep(frame.luma)
+    return cache[kind]
+
+
 def _prep_fine(y: np.ndarray) -> np.ndarray:
     g = cv2.resize(y, (320, 180), interpolation=cv2.INTER_AREA).astype(np.float32)
     return cv2.GaussianBlur(g, (0, 0), 0.8)
@@ -174,7 +184,7 @@ def match_lr_in_hr_window(
 
     scores = np.empty(len(hr_frames), dtype=np.float32)
     for i, bf in enumerate(hr_frames):
-        hc = _prep_coarse(bf.luma)
+        hc = _thumb(bf, "coarse", _prep_coarse)
         if float(hc.std()) < 6.0:
             scores[i] = 0.0
         else:
@@ -203,7 +213,7 @@ def match_lr_in_hr_window(
     for idx in cand_indices:
         if float(scores[idx]) < peak_ncc - 0.06:
             continue
-        hf_al = _align_gain_and_shift(_prep_fine(hr_frames[idx].luma), lf)
+        hf_al = _align_gain_and_shift(_thumb(hr_frames[idx], "fine", _prep_fine), lf)
         fine_cache[idx] = hf_al
         err_map = np.abs(lf - hf_al)
         blk_err = cv2.blur(err_map, (20, 20))[10:-10, 10:-10]
@@ -216,7 +226,7 @@ def match_lr_in_hr_window(
     if not ranked:
         best_j = best_coarse_i
         best_p95 = 0.0
-        h_best = _align_gain_and_shift(_prep_fine(hr_frames[best_j].luma), lf)
+        h_best = _align_gain_and_shift(_thumb(hr_frames[best_j], "fine", _prep_fine), lf)
     else:
         ranked.sort(key=lambda x: x[0])
         _, best_p95, best_j = ranked[0]
@@ -246,7 +256,7 @@ def match_lr_in_hr_window(
                 if 0 <= nb < len(hr_frames):
                     nb_al = fine_cache.get(nb)
                     if nb_al is None:
-                        nb_al = _align_gain_and_shift(_prep_fine(hr_frames[nb].luma), lf)
+                        nb_al = _align_gain_and_shift(_thumb(hr_frames[nb], "fine", _prep_fine), lf)
                     diff_h = nb_al[crop_sl] - h_best[crop_sl]
                     denom = float(np.sum(diff_h * diff_h))
                     # Only test if neighbor actually differs significantly (not a held cel!)
@@ -272,8 +282,9 @@ def match_lr_in_hr_window(
     )
 
 
-# Furthest apart two time predictions can be and still share one search window in memory
-MAX_SPAN_SEC = 8.0
+# After this many frames in a row without a match, search this many seconds around the prediction.
+# Learned in SRDC9: LaserDisc and Blu-ray edits can differ by half a minute from one scene to the next.
+LOST_SEARCH = {10: 120.0, 25: 1e9, 60: 1e9}
 
 
 class _ClockTracker:
@@ -293,6 +304,12 @@ class _ClockTracker:
         if not self._recent:
             return None
         return float(np.median([hr + rate * (t_lr - lr) for lr, hr in self._recent]))
+
+    def relock(self, t_lr: float, t_hr: float) -> None:
+        """Start over from here, after the old timeline stopped matching anything."""
+        self._recent.clear()
+        self._recent.append((t_lr, t_hr))
+        self._odd = None
 
     def learn(self, t_lr: float, t_hr: float, rate: float) -> None:
         guess = self.predict(t_lr, rate)
@@ -371,7 +388,7 @@ def stream_matched_pairs(
             for f in frames:
                 if f.pts is None:
                     continue
-                ft = float(f.pts * tb_lr)
+                ft = frame_seconds(f, tb_lr)
                 if ft < ls - 0.02:
                     continue
                 if ft > le + 0.02:
@@ -438,19 +455,32 @@ def stream_matched_pairs(
                 if consecutive_misses >= 8:
                     win = max(win, 12.0)
 
-                if 0.4 < gap <= MAX_SPAN_SEC:
+                # Furthest apart the two can be and still share one search window in memory
+                max_span = hr_reader.max_window_sec - 2.0 * cfg.hr_window_sec
+                if 0.4 < gap <= max_span:
                     # The two disagree (usually around an edit): search one window covering both
-                    hr_frames = hr_reader.get_window((pred_hr + map_hr) / 2.0, min(6.5, win + gap / 2.0))
+                    hr_frames = hr_reader.get_window((pred_hr + map_hr) / 2.0, win + gap / 2.0)
                     match = match_lr_in_hr_window(lr_y, pred_hr, hr_frames, cfg, other_hr_t=map_hr)
                 else:
                     hr_frames = hr_reader.get_window(pred_hr, win)
                     match = match_lr_in_hr_window(lr_y, pred_hr, hr_frames, cfg)
-                    if gap > MAX_SPAN_SEC and (match is None or match[1] < 0.9):
+                    if gap > max_span and gap > 0.4 and (match is None or match[1] < 0.9):
                         # Too far apart for one window: try the TimeMap's spot and keep the better fit
                         hr_frames = hr_reader.get_window(map_hr, max(win, 4.0))
                         other = match_lr_in_hr_window(lr_y, map_hr, hr_frames, cfg)
                         if other is not None and (match is None or other[1] > match[1]):
                             match = other
+
+                found_far = False
+                if match is None and consecutive_misses + 1 in LOST_SEARCH:
+                    # Lost for a while: one release may be missing a scene. Look much further away.
+                    t_found = find_lr_frame_in_hr(
+                        hr_info, hr_transform, lr_y, pred_hr, LOST_SEARCH[consecutive_misses + 1], hs, he, 0.8, cancel_check,
+                    )
+                    if t_found is not None:
+                        hr_frames = hr_reader.get_window(t_found, cfg.hr_window_sec)
+                        match = match_lr_in_hr_window(lr_y, t_found, hr_frames, cfg)
+                        found_far = match is not None
 
                 if match is None:
                     stats.unmatched += 1
@@ -460,7 +490,9 @@ def stream_matched_pairs(
                 best_bf, coarse_ncc, fine_p95, blend_gain, blend_alpha, is_blended, ambiguous = match
                 consecutive_misses = 0
 
-                if coarse_ncc >= 0.82 and not ambiguous:
+                if found_far:
+                    clock.relock(ft, best_bf.pts)
+                elif coarse_ncc >= 0.82 and not ambiguous:
                     clock.learn(ft, best_bf.pts, rate)
 
                 if is_blended:
@@ -474,7 +506,7 @@ def stream_matched_pairs(
 
                 # Decode full-quality BGR ONLY for verified surviving pairs!
                 lr_bgr = lr_transform.apply(
-                    frame_to_bgr(f, chroma_lanczos=lr_transform.chroma_lanczos, tonemap_hdr=lr_transform.tonemap_hdr)
+                    lr_transform.to_bgr(f)
                 )
                 hr_bgr = best_bf.get_bgr()
 

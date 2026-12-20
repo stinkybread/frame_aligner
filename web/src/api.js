@@ -1,19 +1,19 @@
 export async function apiJson(url, options = {}) {
-  const res = await fetch(url, {
-    headers: { "Content-Type": "application/json", ...(options.headers || {}) },
-    ...options,
-  });
-  if (!res.ok) {
-    let msg = `HTTP ${res.status}`;
-    try {
-      const data = await res.json();
-      msg = data.detail || JSON.stringify(data);
-    } catch {
-      msg = await res.text();
-    }
-    throw new Error(msg);
+  let res;
+  try {
+    res = await fetch(url, { headers: { "Content-Type": "application/json" }, ...options });
+  } catch {
+    throw new Error("FrameAligner isn't answering. Check that its window is still open.");
   }
-  return res.json();
+  if (res.ok) return res.json();
+  const text = await res.text(); // a body can only be read once
+  let msg = text;
+  try {
+    const { detail } = JSON.parse(text);
+    // Validation errors come as a list
+    msg = Array.isArray(detail) ? detail.map((d) => `${(d.loc || []).slice(1).join(".")}: ${d.msg}`).join("; ") : detail;
+  } catch {}
+  throw Object.assign(new Error(msg || `The server answered with error ${res.status}.`), { status: res.status });
 }
 
 export async function browseNative(mode = "folder", title = "Select Folder", initialDir = "") {
@@ -93,4 +93,11 @@ export const plural = (n, word) => `${n.toLocaleString()} ${word}${n === 1 ? "" 
 
 export function openFolder(path) {
   return apiJson("/api/open-folder", { method: "POST", body: JSON.stringify({ path }) });
+}
+
+/** A sentence naming the files a folder scan could not pair up, or "". */
+export function leftOver({ lr = [], hr = [] } = {}) {
+  const side = (files, has, lacks) => files.length > 0 &&
+    `${files.length === 1 ? `1 ${has} video has` : `${files.length} ${has} videos have`} no ${lacks} with the same name: ${files.slice(0, 3).join(", ")}${files.length > 3 ? ` and ${files.length - 3} more` : ""}.`;
+  return [side(lr, "LR", "HR"), side(hr, "HR", "LR")].filter(Boolean).join(" ");
 }

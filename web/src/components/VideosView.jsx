@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from "react";
 import { ChevronDown, FolderOpen, Play, SlidersHorizontal, Trash2 } from "lucide-react";
-import { apiJson, browseNative, fmtTime, parseTimeInput, plural, samePath } from "../api";
+import { apiJson, browseNative, fmtTime, leftOver, parseTimeInput, plural, samePath } from "../api";
 import { runMessage, syncStatus } from "../status";
 import { Check, Field, Select } from "./fields";
 import OutputOptions from "./OutputOptions";
@@ -66,12 +66,12 @@ export default function VideosView({
   const scan = async (lrDir, hrDir) => {
     setScanning(true);
     try {
-      const { pairs: found } = await apiJson("/api/scan-folders", {
+      const { pairs: found, unmatched } = await apiJson("/api/scan-folders", {
         method: "POST",
         body: JSON.stringify({ lr_folder: lrDir.trim(), hr_folder: hrDir.trim() }),
       });
-      if (!found.length) notify("No matching file names in those two folders. An LR and HR video pair up when their names are the same.", { error: true });
-      else onPairsFound(found);
+      if (!found.length) notify(`No matching file names in those two folders. An LR and HR video pair up when their names are the same. ${leftOver(unmatched)}`, { error: true });
+      else onPairsFound(found, unmatched);
     } catch (e) {
       notify(e.message, { error: true });
     } finally {
@@ -166,7 +166,7 @@ export default function VideosView({
             {enabled.length > 0 && !job.running && (
               <div className="hero-note">
                 Syncs, aligns and exports without stopping.
-                {kept + quarantined > 0 && " Frames are aligned again from scratch, so any you quarantined by hand can come back."}{" "}
+                {kept + quarantined > 0 && " Frames are aligned again from scratch, including any you quarantined by hand. The current ones move to a dated folder in the project."}{" "}
                 <button className="link" disabled={job.busy} onClick={() => onSync(null)}>Just sync</button>
               </div>
             )}

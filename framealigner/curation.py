@@ -5,19 +5,19 @@ Dataset Curation Engine (Zero External Dependencies):
   2. Paired Tiling:
        - Sharpness-NMS (integral |Laplacian| + greedy NMS + global percentile)
        - Uniform Grid (with configurable overlap)
-  3. Diversity-Maximizing Validation Split (farthest-point 64-bit DCT pHash)
+  3. Diversity-Maximizing Validation Split (farthest-point 64-bit DCT pHash),
+     held out: a validation frame appears in neither the training folders nor the tiles
   4. Multi-Episode Dataset Merger with full provenance manifest.json
 """
 
 from __future__ import annotations
 
 import hashlib
-import json
 import math
 import random
 import shutil
 from collections import defaultdict
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
@@ -25,8 +25,9 @@ from typing import Callable, Dict, List, Optional, Tuple
 import cv2
 import numpy as np
 
-from .config import CurationConfig
-from .utils import IMG_EXTS, compute_phash, hamming_distance, imread_bgr, imwrite_image
+from .color import apply_color_variant
+from .config import ColorConfig, CurationConfig
+from .utils import IMG_EXTS, JobCancelled, compute_phash, hamming_distance, image_size, imread_bgr, imwrite_image, write_json
 
 
 # ============================================================================
@@ -138,18 +139,10 @@ def rank_pool_pareto(
 
     for j, col in enumerate(cols):
         raw = np.array([m.get(col, float("nan")) for m in items_metrics], dtype=np.float64)
-        valid = np.isfinite(raw)
-        if not valid.any():
-            pct_mat[:, j] = 0.5
-            continue
-        # Impute missing with median
-        med = float(np.median(raw[valid]))
-        raw = np.where(valid, raw, med)
-        # Convert to [0, 1] percentile where higher is ALWAYS better
-        order = np.argsort(raw)
-        ranks = np.empty(n, dtype=np.float64)
-        ranks[order] = np.linspace(0.0, 1.0, n)
-        pct_mat[:, j] = ranks if METRIC_HIGHER_BETTER[col] else (1.0 - ranks)
+        good = raw if METRIC_HIGHER_BETTER[col] else -raw
+        # A frame that can't be measured (no edges, nearly blank) ranks last, as in SRDC9
+        good = np.where(np.isfinite(raw), good, -np.inf)
+        pct_mat[np.argsort(good, kind="stable"), j] = np.linspace(0.0, 1.0, n)
 
     w_sum = float(w_vec.sum()) or 1.0
     weighted_mean = (pct_mat @ w_vec) / w_sum
@@ -303,25 +296,109 @@ def select_validation_indices(
 # ============================================================================
 
 @dataclass
+class ExportSource:
+    """One video's aligned folder. `kept` maps file name to record; None means every image counts."""
+    pair_name: str
+    folder: Path
+    kept: Optional[Dict[str, dict]] = None
+
+
+@dataclass
 class ExportResult:
     export_dir: str
+    scale: int = 0
     total_source_pairs: int = 0
     kept_after_ranking: int = 0
-    tiles_created: int = 0
+    train_pairs: int = 0
     val_pairs: int = 0
+    tiles_created: int = 0
+    skipped: int = 0                 # unreadable, or HR not an exact multiple of LR
     variants: List[str] = field(default_factory=list)
     manifest_path: str = ""
 
     def to_dict(self) -> dict:
-        return {
-            "export_dir": self.export_dir,
-            "total_source_pairs": self.total_source_pairs,
-            "kept_after_ranking": self.kept_after_ranking,
-            "tiles_created": self.tiles_created,
-            "val_pairs": self.val_pairs,
-            "variants": self.variants,
-            "manifest_path": self.manifest_path,
-        }
+        return asdict(self)
+
+
+def free_export_dir(wanted: Path) -> Path:
+    """The folder itself if it's new or empty, otherwise the first unused numbered one next to it."""
+    cand, k = wanted, 2
+    while cand.exists() and (not cand.is_dir() or any(cand.iterdir())):
+        cand, k = wanted.with_name(f"{wanted.name}_{k}"), k + 1
+    return cand
+
+
+def _pair_scale(lr_path: Path, hr_path: Path) -> Optional[int]:
+    """The real HR/LR scale, read from the images. None if HR isn't an exact multiple of LR."""
+    lr, hr = image_size(lr_path), image_size(hr_path)
+    if not lr or not hr or min(lr) < 1:
+        return None
+    s = hr[0] // lr[0]
+    return s if s >= 1 and hr == (lr[0] * s, lr[1] * s) else None
+
+
+def _collect_items(sources: List[ExportSource], res: ExportResult) -> List[dict]:
+    items = []
+    scales: Dict[int, List[str]] = defaultdict(list)
+    for src in sources:
+        lr_dir, hr_dir = src.folder / "LR", src.folder / "HR"
+        if not lr_dir.is_dir() or not hr_dir.is_dir():
+            continue
+        for lr_p in sorted(p for p in lr_dir.iterdir() if p.is_file() and p.suffix.lower() in IMG_EXTS):
+            if src.kept is not None and lr_p.name not in src.kept:
+                continue
+            hr_p = hr_dir / lr_p.name
+            if not hr_p.exists():
+                continue
+            s = _pair_scale(lr_p, hr_p)
+            if s is None:
+                res.skipped += 1
+                continue
+            if src.pair_name not in scales[s]:
+                scales[s].append(src.pair_name)
+            items.append({
+                "pair_name": src.pair_name, "orig_name": lr_p.name, "folder": src.folder,
+                "lr_path": lr_p, "hr_path": hr_p, "record": (src.kept or {}).get(lr_p.name, {}),
+            })
+    if len(scales) > 1:
+        groups = "; ".join(f"{', '.join(names)} at {s}x" for s, names in sorted(scales.items()))
+        raise ValueError(
+            f"These videos were aligned at different scales ({groups}), so they can't share one dataset. "
+            "Align them again with the same scale, or untick some on the Videos page."
+        )
+    res.scale = next(iter(scales), 0)
+    return items
+
+
+def _name_items(items: List[dict], scheme: str) -> None:
+    used = set()
+    for idx, it in enumerate(items, start=1):
+        stem, prefix = Path(it["orig_name"]).stem, it["pair_name"]
+        if scheme == "sequential":
+            name = f"{idx:06d}"
+        elif scheme == "hash":
+            name = _file_md5_short(it["lr_path"])
+        else:
+            name = stem if stem.startswith(prefix + "_") else f"{prefix}_{stem}"
+        # Windows ignores case, and two identical frames share a hash: never let one replace another
+        base, k = name, 2
+        while name.lower() in used:
+            name, k = f"{base}_{k}", k + 1
+        used.add(name.lower())
+        it["name"] = f"{name}.png"
+
+
+def _write_variant(it: dict, variant: str, dst: Path, color: ColorConfig) -> None:
+    """Copy the regraded image, or make it now if it's missing or came from another method."""
+    src = it["folder"] / variant / it["orig_name"]
+    made_with = (it["record"].get("color") or {}).get(variant, {}).get("method", color.method)
+    if src.is_file() and made_with == color.method:
+        shutil.copyfile(src, dst)
+        return
+    lr, hr = imread_bgr(it["lr_path"]), imread_bgr(it["hr_path"])
+    if lr is None or hr is None:
+        raise OSError(f"Could not read {it['lr_path'].name} from {it['pair_name']}")
+    imwrite_image(dst, apply_color_variant(lr, hr, variant, color)[0])
 
 
 def _file_md5_short(path: Path, n: int = 10) -> str:
@@ -333,219 +410,160 @@ def _file_md5_short(path: Path, n: int = 10) -> str:
 
 
 def export_dataset(
-    aligned_dirs: List[Tuple[str, Path]],  # list of (pair_name, aligned_folder_with_LR_HR)
+    sources: List[ExportSource],
     export_dir: Path,
-    scale: int,
     cfg: CurationConfig,
+    color: Optional[ColorConfig] = None,
     progress_cb: Optional[Callable[[str, float], None]] = None,
+    cancel_check: Optional[Callable[[], bool]] = None,
 ) -> ExportResult:
     """
-    Merge all non-quarantined aligned pairs across episodes, optionally rank &
-    filter via Pareto quality metrics, create synced tiles, split VAL set,
-    and write manifest.json.
+    Merge kept pairs across videos, rank them, hold out a validation set, cut paired
+    tiles from the training frames and write manifest.json.
+
+    Writes into a new or empty folder only. If it fails or is stopped, the half-made
+    dataset is removed again, so what's there is always complete.
     """
+    if export_dir.exists() and (not export_dir.is_dir() or any(export_dir.iterdir())):
+        raise ValueError(f"{export_dir} already has files in it. Choose an empty folder.")
+    new_folder = not export_dir.exists()
     export_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        return _export(sources, export_dir, cfg, color or ColorConfig(enable_variants=False), progress_cb, cancel_check)
+    except BaseException:
+        # Everything in here was written by this call: the folder was empty a moment ago
+        for p in list(export_dir.iterdir()):
+            shutil.rmtree(p, ignore_errors=True) if p.is_dir() else p.unlink(missing_ok=True)
+        if new_folder:
+            shutil.rmtree(export_dir, ignore_errors=True)
+        raise
+
+
+def _export(sources, export_dir, cfg, color, progress_cb, cancel_check) -> ExportResult:
+    def step(msg: str, frac: float) -> None:
+        if cancel_check and cancel_check():
+            raise JobCancelled()
+        if progress_cb:
+            progress_cb(msg, frac)
+
     res = ExportResult(export_dir=str(export_dir))
-
-    # 1. Discover all active pairs & variant folders
-    items = []
-    all_variants = set()
-    for pair_name, folder in aligned_dirs:
-        lr_dir = folder / "LR"
-        hr_dir = folder / "HR"
-        if not lr_dir.is_dir() or not hr_dir.is_dir():
-            continue
-        variants_here = {}
-        for sub in folder.iterdir():
-            if sub.is_dir() and (sub.name in ("LR", "HR") or sub.name.startswith(("HR_", "LR_"))):
-                variants_here[sub.name] = sub
-                all_variants.add(sub.name)
-        for lr_p in sorted(lr_dir.iterdir()):
-            if lr_p.is_file() and lr_p.suffix.lower() in IMG_EXTS:
-                hr_p = hr_dir / lr_p.name
-                if hr_p.exists():
-                    items.append({
-                        "pair_name": pair_name,
-                        "orig_name": lr_p.name,
-                        "lr_path": lr_p,
-                        "hr_path": hr_p,
-                        "variants": variants_here,
-                    })
-
+    step("Checking frames", 0.0)
+    items = _collect_items(sources, res)
     res.total_source_pairs = len(items)
-    res.variants = sorted(all_variants)
+    res.variants = ["HR", "LR", *(v for v in color.variants if color.enable_variants and v != "HR")]
     if not items:
-        return res
+        raise ValueError("No kept frames to export.")
 
-    # 2. Optional Multi-Metric Pareto Quality Ranking
+    # 1. Rank, and keep the best
     if cfg.enable_quality_ranking and len(items) > 1:
         metrics_list = []
         for i, it in enumerate(items):
-            if progress_cb and i % 10 == 0:
-                progress_cb("Scoring image sharpness & cleanliness", 0.30 * (i / len(items)))
+            step("Scoring image sharpness and cleanliness", 0.30 * i / len(items))
             hr_im = imread_bgr(it["hr_path"])
-            m = compute_quality_metrics(hr_im) if hr_im is not None else {}
-            it["quality_metrics"] = m
-            metrics_list.append(m)
-        scores = rank_pool_pareto(metrics_list, cfg)
-        for it, sc in zip(items, scores):
+            metrics_list.append(compute_quality_metrics(hr_im) if hr_im is not None else {})
+        for it, sc in zip(items, rank_pool_pareto(metrics_list, cfg)):
             it["rank_score"] = float(sc)
         items.sort(key=lambda x: -x["rank_score"])
-        keep_n = max(1, int(round(len(items) * float(np.clip(cfg.keep_fraction, 0.05, 1.0)))))
-        items = items[:keep_n]
-
+        items = items[:max(1, math.ceil(len(items) * float(np.clip(cfg.keep_fraction, 0.05, 1.0)) - 1e-9))]
     res.kept_after_ranking = len(items)
+    _name_items(items, cfg.naming_scheme)
 
-    # 3. Copy merged full-frame dataset
-    for v in res.variants:
-        (export_dir / v).mkdir(parents=True, exist_ok=True)
-
-    manifest_files = {}
-    merged_lr_paths: List[Path] = []
-    merged_names: List[str] = []
-
-    for idx, it in enumerate(items, start=1):
-        if progress_cb and idx % 20 == 0:
-            progress_cb("Merging dataset files", 0.30 + 0.25 * (idx / len(items)))
-        if cfg.naming_scheme == "sequential":
-            new_name = f"{idx:06d}.png"
-        elif cfg.naming_scheme == "hash":
-            new_name = f"{_file_md5_short(it['lr_path'])}.png"
-        else:
-            stem = Path(it["orig_name"]).stem
-            prefix = it["pair_name"]
-            new_name = f"{stem}.png" if stem.startswith(prefix + "_") else f"{prefix}_{stem}.png"
-
-        for vname, vdir in it["variants"].items():
-            src = vdir / it["orig_name"]
-            if src.exists():
-                shutil.copy2(src, export_dir / vname / new_name)
-
-        merged_lr_paths.append(export_dir / "LR" / new_name)
-        merged_names.append(new_name)
-        manifest_files[new_name] = {
-            "source_pair": it["pair_name"],
-            "original_name": it["orig_name"],
-            "rank_score": round(it.get("rank_score", 0.0), 4),
-        }
-
-    # 4. Optional Diversity Validation Split (VAL/)
-    if cfg.create_validation_set and merged_lr_paths:
-        if progress_cb:
-            progress_cb("Creating diversity validation split", 0.60)
+    # 2. Hold out validation frames, at most a fifth so a small dataset keeps enough to train on
+    val_idxs: List[int] = []
+    if cfg.create_validation_set:
+        step("Choosing validation frames", 0.31)
         val_idxs = select_validation_indices(
-            merged_lr_paths, cfg.val_size, method=cfg.val_method, min_phash_dist=cfg.val_min_phash_distance
+            [it["lr_path"] for it in items], min(cfg.val_size, len(items) // 5),
+            method=cfg.val_method, min_phash_dist=cfg.val_min_phash_distance,
         )
-        val_dir = export_dir / "VAL"
+    held_out = set(val_idxs)
+    val = [items[i] for i in val_idxs]
+    train = [it for i, it in enumerate(items) if i not in held_out]
+    for k, it in enumerate(val, start=1):
+        it["name"] = f"val_{k:03d}.png"
+    res.val_pairs, res.train_pairs = len(val), len(train)
+
+    # 3. Write the full frames
+    for part in ([export_dir, export_dir / "VAL"] if val else [export_dir]):
         for v in res.variants:
-            (val_dir / v).mkdir(parents=True, exist_ok=True)
-        for vi, orig_i in enumerate(val_idxs, start=1):
-            mname = merged_names[orig_i]
-            vname_out = f"val_{vi:03d}.png"
-            for v in res.variants:
-                src = export_dir / v / mname
-                if src.exists():
-                    shutil.copy2(src, val_dir / v / vname_out)
-        res.val_pairs = len(val_idxs)
-
-    # 5. Optional Paired Tiling (Sharpness-NMS or Uniform Grid)
-    if cfg.enable_tiling and merged_names:
-        tiles_dir = export_dir / "TILES"
+            (part / v).mkdir(parents=True, exist_ok=True)
+    for i, (root, it) in enumerate([(export_dir, t) for t in train] + [(export_dir / "VAL", t) for t in val]):
+        step("Copying frames", 0.35 + 0.25 * i / len(items))
+        shutil.copyfile(it["lr_path"], root / "LR" / it["name"])
+        shutil.copyfile(it["hr_path"], root / "HR" / it["name"])
         for v in res.variants:
-            (tiles_dir / v).mkdir(parents=True, exist_ok=True)
+            if v not in ("HR", "LR"):
+                _write_variant(it, v, root / v / it["name"], color)
 
-        hr_ts = int(cfg.hr_tile_size)
-        lr_ts = max(16, hr_ts // max(1, scale))
-        hr_ts = lr_ts * max(1, scale)  # exact scale multiple
+    # 4. Cut tiles from the training frames
+    if cfg.enable_tiling:
+        res.tiles_created = _write_tiles(export_dir, [it["name"] for it in train], res, cfg, step)
 
-        if cfg.tile_mode == "sharpness_nms":
-            # Pass 1: per-image greedy NMS
-            all_cands: List[Tuple[str, int, int, float]] = []
-            for i, mname in enumerate(merged_names):
-                if progress_cb and i % 10 == 0:
-                    progress_cb("Computing Sharpness-NMS tiles", 0.65 + 0.15 * (i / len(merged_names)))
-                hr_im = imread_bgr(export_dir / "HR" / mname)
-                if hr_im is None:
-                    continue
-                # Snap stride & min_distance to scale multiples so HR/LR stay pixel-exact
-                stride = max(scale, (cfg.tile_stride // scale) * scale)
-                sel = greedy_nms_tiles(
-                    hr_im, hr_ts, stride=stride, min_distance=cfg.tile_min_distance,
-                    max_tiles=cfg.tile_max_per_image, local_factor=cfg.tile_local_factor,
-                )
-                for r, c, sc in sel:
-                    # Snap r, c to exact scale multiples
-                    r_s = (r // scale) * scale
-                    c_s = (c // scale) * scale
-                    all_cands.append((mname, r_s, c_s, sc))
-
-            if all_cands:
-                scores = np.array([t[3] for t in all_cands], dtype=np.float64)
-                thr = float(np.percentile(scores, cfg.tile_global_percentile)) if cfg.tile_global_percentile > 0 else 0.0
-                kept_tiles = [t for t in all_cands if t[3] >= thr]
-                by_img: Dict[str, List[Tuple[int, int]]] = defaultdict(list)
-                for mname, r, c, _ in kept_tiles:
-                    by_img[mname].append((r, c))
-
-                t_count = 0
-                for idx, (mname, coords) in enumerate(by_img.items()):
-                    if progress_cb and idx % 10 == 0:
-                        progress_cb("Writing paired tiles", 0.80 + 0.18 * (idx / max(1, len(by_img))))
-                    stem = Path(mname).stem
-                    imgs = {v: imread_bgr(export_dir / v / mname) for v in res.variants if (export_dir / v / mname).exists()}
-                    for r, c in coords:
-                        lr_r, lr_c = r // scale, c // scale
-                        tname = f"{stem}_{r}_{c}.png"
-                        for v, im in imgs.items():
-                            if im is None:
-                                continue
-                            if v == "LR" or v.startswith("LR_"):
-                                crop = im[lr_r:lr_r + lr_ts, lr_c:lr_c + lr_ts]
-                            else:
-                                crop = im[r:r + hr_ts, c:c + hr_ts]
-                            if crop.shape[0] > 0 and crop.shape[1] > 0:
-                                imwrite_image(tiles_dir / v / tname, crop)
-                        t_count += 1
-                res.tiles_created = t_count
-        else:
-            # Uniform Grid Tiling
-            t_count = 0
-            for idx, mname in enumerate(merged_names):
-                if progress_cb and idx % 10 == 0:
-                    progress_cb("Writing uniform grid tiles", 0.65 + 0.33 * (idx / len(merged_names)))
-                stem = Path(mname).stem
-                imgs = {v: imread_bgr(export_dir / v / mname) for v in res.variants if (export_dir / v / mname).exists()}
-                lr_im = imgs.get("LR")
-                if lr_im is None:
-                    continue
-                coords = grid_tiles_coords(lr_im.shape[0], lr_im.shape[1], lr_ts, cfg.tile_overlap)
-                for ti, (lr_r, lr_c) in enumerate(coords):
-                    r, c = lr_r * scale, lr_c * scale
-                    tname = f"{stem}_tile{ti:03d}.png"
-                    for v, im in imgs.items():
-                        if im is None:
-                            continue
-                        if v == "LR" or v.startswith("LR_"):
-                            crop = im[lr_r:lr_r + lr_ts, lr_c:lr_c + lr_ts]
-                        else:
-                            crop = im[r:r + hr_ts, c:c + hr_ts]
-                        imwrite_image(tiles_dir / v / tname, crop)
-                    t_count += 1
-            res.tiles_created = t_count
-
-    # 6. Write manifest.json
+    # 5. Say where every image came from
     if cfg.generate_manifest:
+        def origin(it: dict) -> dict:
+            d = {"source_pair": it["pair_name"], "original_name": it["orig_name"]}
+            if "rank_score" in it:
+                d["rank_score"] = round(it["rank_score"], 4)
+            return d
+
         mpath = export_dir / "manifest.json"
-        manifest = {
-            "created": datetime.now().isoformat(),
-            "scale": scale,
-            "summary": res.to_dict(),
-            "files": manifest_files,
-        }
-        with open(mpath, "w", encoding="utf-8") as f:
-            json.dump(manifest, f, indent=2)
         res.manifest_path = str(mpath)
+        write_json(mpath, {
+            "created": datetime.now().isoformat(),
+            "scale": res.scale,
+            "summary": res.to_dict(),
+            "files": {it["name"]: origin(it) for it in train},
+            "validation": {it["name"]: origin(it) for it in val},
+        })
 
     if progress_cb:
         progress_cb("Dataset export complete", 1.0)
     return res
+
+
+def _write_tiles(export_dir: Path, names: List[str], res: ExportResult, cfg: CurationConfig, step) -> int:
+    scale = res.scale
+    tiles_dir = export_dir / "TILES"
+    for v in res.variants:
+        (tiles_dir / v).mkdir(parents=True, exist_ok=True)
+    lr_ts = max(16, int(cfg.hr_tile_size) // scale)
+    hr_ts = lr_ts * scale  # always an exact multiple
+
+    # Where to cut, in LR pixels, so LR and HR tiles cover exactly the same picture
+    spots: List[Tuple[str, List[Tuple[str, int, int]]]] = []
+    if cfg.tile_mode == "sharpness_nms":
+        cands: List[Tuple[str, int, int, float]] = []
+        stride = max(scale, (cfg.tile_stride // scale) * scale)
+        for i, name in enumerate(names):
+            step("Finding the sharpest areas", 0.60 + 0.15 * i / len(names))
+            hr_im = imread_bgr(export_dir / "HR" / name)
+            if hr_im is None:
+                raise OSError(f"Could not read back {name}")
+            cands += [(name, r // scale, c // scale, sc) for r, c, sc in greedy_nms_tiles(
+                hr_im, hr_ts, stride=stride, min_distance=cfg.tile_min_distance,
+                max_tiles=cfg.tile_max_per_image, local_factor=cfg.tile_local_factor,
+            )]
+        floor = float(np.percentile([t[3] for t in cands], cfg.tile_global_percentile)) if cands else 0.0
+        by_img: Dict[str, List[Tuple[str, int, int]]] = defaultdict(list)
+        for name, r, c, sc in cands:
+            if sc >= floor:
+                by_img[name].append((f"{r * scale}_{c * scale}", r, c))
+        spots = list(by_img.items())
+    else:
+        for name in names:
+            w, h = image_size(export_dir / "LR" / name)
+            spots.append((name, [(f"tile{k:03d}", r, c) for k, (r, c) in enumerate(grid_tiles_coords(h, w, lr_ts, cfg.tile_overlap))]))
+
+    count = 0
+    for i, (name, coords) in enumerate(spots):
+        step("Writing tiles", 0.75 + 0.24 * i / len(spots))
+        imgs = {v: imread_bgr(export_dir / v / name) for v in res.variants}
+        for v, im in imgs.items():
+            if im is None:
+                raise OSError(f"Could not read back {v}/{name}")
+            k = 1 if v.startswith("LR") else scale
+            for label, r, c in coords:
+                imwrite_image(tiles_dir / v / f"{Path(name).stem}_{label}.png", im[r * k:r * k + lr_ts * k, c * k:c * k + lr_ts * k])
+        count += len(coords)
+    return count

@@ -25,15 +25,13 @@ export default function OutputOptions({ config, setConfig, detailed = false }) {
 
   return (
     <div className="opts">
-      {!detailed && (
-        <Option
-          tone="o1"
-          title="Regrade LR to HR"
-          detail="Adds an LR set matched to the HR colours"
-          on={hasRegrade(config)}
-          onToggle={(on) => setConfig((prev) => setVariant(prev, "LR_HRColor", on))}
-        />
-      )}
+      <Option
+        tone="o1"
+        title="Regrade LR to HR"
+        detail="Adds an LR set matched to the HR colours"
+        on={hasRegrade(config)}
+        onToggle={(on) => setConfig((prev) => setVariant(prev, "LR_HRColor", on))}
+      />
       <Option
         tone="o2"
         title="Pareto ranking"
@@ -88,13 +86,13 @@ export default function OutputOptions({ config, setConfig, detailed = false }) {
       <Option
         tone="o4"
         title="Validation set"
-        detail={`${c.val_size} varied pairs copied to VAL`}
+        detail={`Up to ${c.val_size} varied pairs, kept out of training`}
         on={c.create_validation_set}
         onToggle={(on) => set({ create_validation_set: on })}
       >
         {detailed && (
           <div className="two">
-            <Field label="Pairs">
+            <Field label="Pairs, at most a fifth">
               <NumberInput value={c.val_size} min={1} max={100} step={1} onCommit={(v) => set({ val_size: Math.round(v) })} />
             </Field>
             <Field label="Pick by">

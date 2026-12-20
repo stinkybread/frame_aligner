@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { ChevronDown, SlidersHorizontal } from "lucide-react";
-import { apiJson, plural, samePath } from "./api";
+import { apiJson, leftOver, plural, samePath } from "./api";
 import { matchPreset } from "./settings";
 import Logo from "./components/Logo";
 import HomeView from "./components/HomeView";
@@ -34,6 +34,8 @@ export default function App() {
 
   const [config, setConfig] = useState(null); // null until a project is open
   const [saveState, setSaveState] = useState("saved"); // saved | saving | failed
+  const [saves, setSaves] = useState(0); // goes up with each save, so previews know to refresh
+  const [online, setOnline] = useState(true);
   const [syncMap, setSyncMap] = useState({});
   const [summary, setSummary] = useState({});
   const [selectedId, setSelectedId] = useState("");
@@ -48,6 +50,7 @@ export default function App() {
 
   const page = useRef(null);
   const skipSave = useRef(true);
+  const unsaved = useRef(null); // the latest settings, until they reach the server
   const openDir = useRef("");
   const jobDir = useRef("");
   openDir.current = config?.output_dir || "";
@@ -69,7 +72,24 @@ export default function App() {
     if (page.current) page.current.scrollTop = 0;
   };
 
+  const save = async (cfg, keepalive = false) => {
+    unsaved.current = null;
+    const here = () => samePath(openDir.current, cfg.output_dir);
+    try {
+      const d = await apiJson("/api/project/save", { method: "POST", body: JSON.stringify(cfg), keepalive });
+      if (!here()) return;
+      // Changing a trim, crop or resize retires a sync. One that finished after this answer was made stays.
+      setSyncMap((prev) => ({ ...d.sync, ...Object.fromEntries(Object.entries(prev).filter(([, s]) => s.updated > d.at)) }));
+      setSaves((n) => n + 1);
+      if (!unsaved.current) setSaveState("saved");
+    } catch (e) {
+      if (here()) setSaveState("failed");
+      notify(`Could not save ${cfg.project_name}: ${e.message}`, { error: true });
+    }
+  };
+
   const openProject = (data, next = "videos") => {
+    if (unsaved.current) save(unsaved.current); // last edits to the project being left
     skipSave.current = true;
     setConfig(data.config);
     setSyncMap(data.sync || {});
@@ -80,6 +100,7 @@ export default function App() {
     setLastExport(null);
     setSaveState("saved");
     go(next);
+    if (data.notice) notify(data.notice, { error: true });
   };
 
   // First load. A refresh comes back to the project and page you were on.
@@ -91,7 +112,6 @@ export default function App() {
     (async () => {
       try {
         const { projects } = await apiJson("/api/projects");
-        // Loading creates missing folders, so only reopen a project that still exists
         if (projects.some((p) => samePath(p.path, last.dir))) {
           openProject(await apiJson("/api/project/load", { method: "POST", body: JSON.stringify({ path: last.dir }) }), last.view);
         }
@@ -116,16 +136,15 @@ export default function App() {
       return;
     }
     setSaveState("saving");
-    const id = setTimeout(() => {
-      apiJson("/api/project/save", { method: "POST", body: JSON.stringify(config) })
-        .then(() => setSaveState("saved"))
-        .catch((e) => {
-          setSaveState("failed");
-          notify(`Could not save the project: ${e.message}`, { error: true });
-        });
-    }, 500);
+    unsaved.current = config;
+    const id = setTimeout(() => unsaved.current === config && save(config), 500);
     return () => clearTimeout(id);
   }, [config]);
+  useEffect(() => {
+    const flush = () => unsaved.current && save(unsaved.current, true);
+    window.addEventListener("pagehide", flush);
+    return () => window.removeEventListener("pagehide", flush);
+  }, []);
 
   const onDone = (msg) => {
     const { result, cancelled, job_type: type } = msg;
@@ -134,13 +153,13 @@ export default function App() {
     (result?.pairs || []).forEach((p) => {
       setSummary((prev) => ({
         ...prev,
-        [p.pair_name]: { total: p.counts.matched, kept: p.counts.kept, quarantined: p.counts.quarantined, failed: p.counts.align_failed },
+        [p.pair_name]: p.records,
       }));
     });
-    if (type === "export") setLastExport(result);
+    if (type === "export" && result) setLastExport(result);
     else if (result?.export) setLastExport(result.export);
 
-    if (cancelled) return notify("Stopped.");
+    if (cancelled) return notify(type === "export" ? "Stopped. The unfinished export was removed." : "Stopped.");
     if (failed.length) return notify(`${plural(failed.length, "video")} failed and ${failed.length === 1 ? "was" : "were"} skipped: ${names}`, { error: true });
     if (type === "sync") return notify(`Synced ${plural(result.synced.length, "video")}.`);
     notify(type === "align" ? "Alignment finished." : "Dataset exported.");
@@ -196,8 +215,13 @@ export default function App() {
     };
     const connect = () => {
       ws = new WebSocket(`${window.location.protocol === "https:" ? "wss" : "ws"}://${window.location.host}/ws`);
+      ws.onopen = () => setOnline(true);
       ws.onmessage = (ev) => handle(JSON.parse(ev.data));
-      ws.onclose = () => alive && setTimeout(connect, 2000);
+      ws.onclose = () => {
+        if (!alive) return;
+        setOnline(false);
+        setTimeout(connect, 2000);
+      };
     };
     connect();
     return () => {
@@ -226,23 +250,21 @@ export default function App() {
     .then(() => notify("Stopping after the current step."))
     .catch((e) => notify(e.message, { error: true }));
 
-  const pairsFound = (found) => {
-    // Keep trims, ticks and syncs for videos that were already here
+  const pairsFound = (found, unmatched) => {
+    // Keep trims and ticks for videos that were already here
     const key = (p) => `${p.lr_path}|${p.hr_path}`.toLowerCase();
     const before = new Map(config.pairs.map((p) => [key(p), p]));
     const next = found.map((p) => before.get(key(p)) || p);
     const kept = new Set(next.filter((p) => before.has(key(p))).map((p) => p.id));
-    const old = { pairs: config.pairs, syncMap };
+    const old = config.pairs;
     const dropped = config.pairs.length - kept.size;
-    setSyncMap((prev) => Object.fromEntries(Object.entries(prev).filter(([id]) => kept.has(id))));
     setConfig((prev) => ({ ...prev, pairs: next }));
     setSelectedId(next[0].id);
-    notify(`Found ${plural(next.length, "pair")}.${dropped > 0 ? ` Removed ${dropped} that ${dropped === 1 ? "isn't" : "aren't"} in these folders.` : ""}`, dropped > 0 ? {
-      undo: () => {
-        setConfig((prev) => ({ ...prev, pairs: old.pairs }));
-        setSyncMap(old.syncMap);
-      },
-    } : {});
+    const alone = leftOver(unmatched);
+    notify(
+      [`Found ${plural(next.length, "pair")}.`, dropped > 0 && `Removed ${dropped} that ${dropped === 1 ? "isn't" : "aren't"} in these folders.`, alone].filter(Boolean).join(" "),
+      { error: Boolean(alone), undo: dropped > 0 ? () => setConfig((prev) => ({ ...prev, pairs: old })) : null },
+    );
   };
 
   const applyPreset = (key) => {
@@ -283,8 +305,8 @@ export default function App() {
                 </button>
               ))}
             </nav>
-            <span className="dim small" role="status" style={{ minWidth: 52, textAlign: "right", color: saveState === "failed" ? "var(--red-ink)" : undefined }}>
-              {saveState === "saving" ? "Saving" : saveState === "failed" ? "Not saved" : "Saved"}
+            <span className="dim small" role="status" style={{ minWidth: 52, textAlign: "right", color: !online || saveState === "failed" ? "var(--red-ink)" : undefined }}>
+              {!online ? "Reconnecting" : saveState === "saving" ? "Saving" : saveState === "failed" ? "Not saved" : "Saved"}
             </span>
             <button className="btn" onClick={() => setSettingsOpen(true)}><SlidersHorizontal size={16} /> Settings</button>
           </>
@@ -292,6 +314,11 @@ export default function App() {
       </header>
 
       <main className="page" ref={page}>
+        {!online && (
+          <div className="page-in" style={{ marginBottom: 16 }}>
+            <div className="notice">FrameAligner isn't answering. Check that its window is still open; this page reconnects by itself.</div>
+          </div>
+        )}
         {!home && rawJob.running && !mine && (
           <div className="page-in" style={{ marginBottom: 16 }}>
             <div className="notice soft">Another project is running. You can look around, but starting anything here has to wait until it finishes.</div>
@@ -314,7 +341,7 @@ export default function App() {
             onOpenSettings={() => setSettingsOpen(true)}
           />
         ) : view === "sync" ? (
-          <SyncView {...shared} syncMap={syncMap} selectedId={selectedId} setSelectedId={setSelectedId} onSync={sync} />
+          <SyncView {...shared} syncMap={syncMap} saves={saves} selectedId={selectedId} setSelectedId={setSelectedId} onSync={sync} />
         ) : view === "run" ? (
           <RunView
             {...shared}
