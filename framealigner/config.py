@@ -143,9 +143,9 @@ class QCConfig(BaseModel):
 
 class ColorConfig(BaseModel):
     """Color / grade alignment variants."""
-    enable_variants: bool = False
+    enable_variants: bool = True
     variants: List[Literal["HR", "HR_LRColor", "LR_HRColor"]] = Field(
-        default_factory=lambda: ["HR"]
+        default_factory=lambda: ["HR", "LR_HRColor"]
     )
     method: Literal["coupled_regrade", "lab_meanstd", "lab_pdf", "histogram", "reinhard"] = "coupled_regrade"
     preserve_luminance: bool = False      # for Lab/Reinhard methods
@@ -159,7 +159,7 @@ class CurationConfig(BaseModel):
     generate_manifest: bool = True
 
     # Multi-metric Pareto sharpness/cleanliness selection (sharp_select)
-    enable_quality_ranking: bool = False
+    enable_quality_ranking: bool = True
     keep_fraction: float = 0.80
     ranking_method: Literal["soft_pareto", "pareto", "mean"] = "soft_pareto"
     weight_edge_sharpness: float = 2.0
@@ -169,7 +169,7 @@ class CurationConfig(BaseModel):
     weight_noise: float = 1.0
 
     # Paired tiling
-    enable_tiling: bool = False
+    enable_tiling: bool = True
     tile_mode: Literal["sharpness_nms", "grid"] = "sharpness_nms"
     hr_tile_size: int = 512               # LR tile = hr_tile_size // scale
     tile_stride: int = 64
@@ -212,7 +212,7 @@ def get_presets() -> Dict[str, dict]:
                 sampling=SamplingConfig(mode="scene", scene_threshold=0.22, enable_live_blend_gate=True),
                 align=AlignConfig(scale=2, mode="warp_hr", geometric_model="scale_shift", enable_ecc_refine=True, flow_method="dis"),
                 qc=QCConfig(enable_ghost_check=True, ghost_quarantine=True),
-                color=ColorConfig(enable_variants=False, variants=["HR"], method="coupled_regrade"),
+                color=ColorConfig(enable_variants=True, variants=["HR", "LR_HRColor"], method="coupled_regrade"),
             ).model_dump(),
         },
         "anime_raft_precision": {

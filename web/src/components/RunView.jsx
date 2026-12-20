@@ -1,5 +1,5 @@
 import React, { useEffect, useRef } from "react";
-import { Play, Square, Terminal } from "lucide-react";
+import { Play, Square, Terminal, Zap } from "lucide-react";
 import { alignedPreviewUrl } from "../api";
 
 export default function RunView({
@@ -10,6 +10,8 @@ export default function RunView({
   recentPairs,
   logs,
   onStartRun,
+  onRunPipeline,
+  onGoReview,
   onCancel,
   onOpenReview,
 }) {
@@ -20,6 +22,11 @@ export default function RunView({
       logRef.current.scrollTop = logRef.current.scrollHeight;
     }
   }, [logs.length]);
+
+  const enabledCount = config.pairs.filter((p) => p.enabled).length;
+  const finished = !jobState.running && jobState.job_type === "pipeline" && jobState.result?.output_dir === config.output_dir
+    ? jobState.result
+    : null;
 
   const pct = Math.round((jobState.progress || 0) * 100);
 
@@ -36,13 +43,14 @@ export default function RunView({
           </div>
           <div style={{ display: "flex", gap: 8 }}>
             {!jobState.running ? (
-              <button
-                className="btn btn-primary"
-                disabled={!config.pairs.some((p) => p.enabled)}
-                onClick={() => onStartRun(null)}
-              >
-                <Play size={14} /> Run All Enabled Pairs ({config.pairs.filter((p) => p.enabled).length})
-              </button>
+              <>
+                <button className="btn" disabled={!enabledCount} onClick={() => onStartRun(null)} title="Sync if needed, then align. Stops before export.">
+                  <Play size={14} /> Align Only ({enabledCount})
+                </button>
+                <button className="btn btn-primary" disabled={!enabledCount} onClick={onRunPipeline} title="Sync, align and export every ticked video without stopping">
+                  <Zap size={14} /> Run Full Pipeline ({enabledCount})
+                </button>
+              </>
             ) : (
               <button className="btn btn-danger" onClick={onCancel}>
                 <Square size={14} /> Stop Job
@@ -60,6 +68,26 @@ export default function RunView({
             <div className="progress-fill" style={{ width: `${pct}%` }} />
           </div>
         </div>
+
+        {finished?.export && (
+          <div style={{ marginTop: 14, padding: 12, borderRadius: 8, background: "var(--green-bg)", border: "1px solid rgba(52,211,153,0.35)", fontSize: 12.5, display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
+            <div>
+              <strong>Dataset exported:</strong> {finished.export.kept_after_ranking} of {finished.export.total_source_pairs} pairs
+              {finished.export.tiles_created > 0 && ` • ${finished.export.tiles_created} tiles`}
+              {finished.export.val_pairs > 0 && ` • ${finished.export.val_pairs} validation pairs`}
+              <div className="mono" style={{ fontSize: 11.5, marginTop: 2, wordBreak: "break-all" }}>{finished.export.export_dir}</div>
+            </div>
+            <button className="btn btn-sm" onClick={onGoReview}>Review</button>
+          </div>
+        )}
+        {finished?.failed?.length > 0 && (
+          <div style={{ marginTop: 10, padding: 12, borderRadius: 8, background: "var(--red-bg)", border: "1px solid rgba(248,113,113,0.45)", fontSize: 12.5 }}>
+            <strong>Skipped {finished.failed.length} video{finished.failed.length === 1 ? "" : "s"}:</strong>
+            {finished.failed.map((f) => (
+              <div key={f.pair_id} style={{ marginTop: 3 }}>{f.name} ({f.step}): {f.error}</div>
+            ))}
+          </div>
+        )}
 
         {/* Live Telemetry Counters */}
         <div className="grid-5" style={{ marginTop: 14 }}>
@@ -143,7 +171,7 @@ export default function RunView({
             <div style={{ color: "var(--text-muted)" }}>No activity yet.</div>
           ) : (
             logs.map((l, i) => (
-              <div key={i} style={{ color: l.type === "error" ? "var(--red)" : undefined }}>
+              <div key={i} style={{ color: l.type === "error" || l.level === "error" ? "var(--red)" : undefined }}>
                 {l.message || l.error || JSON.stringify(l)}
               </div>
             ))

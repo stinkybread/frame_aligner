@@ -294,11 +294,72 @@ def _validate_targets_before_job(targets):
             )
 
 
+def _scaled_emit(emit, lo: float, hi: float, prefix: str = ""):
+    """Map one step's own 0..1 progress onto the [lo, hi] slice of the whole job."""
+    def _emit(event: dict):
+        if event.get("type") == "progress":
+            frac = min(1.0, max(0.0, float(event.get("progress") or 0.0)))
+            event = {
+                **event,
+                "progress": round(lo + (hi - lo) * frac, 4),
+                "message": f"{prefix}{event.get('message', '')}",
+            }
+        emit(event)
+    return _emit
+
+
+def _sync_targets(ws, targets, cfg, emit, is_cancelled, reuse_cached=False):
+    """
+    Sync every target in order. A pair that fails is logged and skipped so it
+    never stops the rest of the batch. Returns (synced_pairs, failed).
+    """
+    synced, failed = [], []
+    n = len(targets)
+    for i, pair in enumerate(targets):
+        if is_cancelled():
+            break
+        tag = f"[{i+1}/{n}]"
+        if reuse_cached:
+            cached = ws.load_sync(pair.id, expected_lr=pair.lr_path, expected_hr=pair.hr_path)
+            if cached and cached.get("solution", {}).get("ok"):
+                emit({"type": "log", "message": f"{tag} {pair.name}: already synced, reusing it"})
+                synced.append(pair)
+                continue
+
+        emit({"type": "log", "message": f"{tag} Analyzing sync for {pair.name}..."})
+        pair_emit = _scaled_emit(emit, i / n, (i + 1) / n, prefix=f"Sync {i+1}/{n} - {pair.name}: ")
+        pair_emit({"type": "progress", "pair_id": pair.id, "stage": "sync", "message": "Probing", "progress": 0.0})
+        try:
+            res = run_sync_for_pair(ws, pair, cfg, emit=pair_emit)
+            sol = res["solution"]
+            error = None if sol.get("ok") else ((sol.get("messages") or ["no reliable match"])[-1])
+            emit({"type": "sync_ready", "pair_id": pair.id, "data": res})
+        except Exception as exc:
+            error = str(exc) or type(exc).__name__
+        if error is None:
+            synced.append(pair)
+        else:
+            failed.append({"pair_id": pair.id, "name": pair.name, "step": "sync", "error": error})
+            emit({"type": "log", "level": "error", "message": f"{tag} Sync failed for {pair.name}: {error}"})
+    return synced, failed
+
+
+def _next_export_dir(root: Path) -> Path:
+    """First unused EXPORT_DATASET folder, so an automated run never mixes into an older export."""
+    cand = root / "EXPORT_DATASET"
+    k = 2
+    while cand.exists() and (not cand.is_dir() or any(cand.iterdir())):
+        cand = root / f"EXPORT_DATASET_{k}"
+        k += 1
+    return cand
+
+
 @app.post("/api/jobs/sync")
 def start_sync_job(req: ProjectActionRequest):
     cfg = req.config
     if not cfg.output_dir:
         raise HTTPException(status_code=400, detail="output_dir is required")
+    project_dir = cfg.output_dir
     ws = ProjectWorkspace(cfg.output_dir)
     ws.save_config(cfg)
 
@@ -308,15 +369,8 @@ def start_sync_job(req: ProjectActionRequest):
     _validate_targets_before_job(targets)
 
     def _task(emit, is_cancelled):
-        out = {}
-        for i, pair in enumerate(targets):
-            if is_cancelled():
-                break
-            emit({"type": "log", "message": f"[{i+1}/{len(targets)}] Analyzing sync for {pair.name}..."})
-            res = run_sync_for_pair(ws, pair, cfg, emit=emit)
-            out[pair.id] = res
-            emit({"type": "sync_ready", "pair_id": pair.id, "data": res})
-        return out
+        synced, failed = _sync_targets(ws, targets, cfg, emit, is_cancelled)
+        return {"output_dir": project_dir, "synced": [p.id for p in synced], "failed": failed}
 
     if not runner.start("sync", _task):
         raise HTTPException(status_code=409, detail="Another job is already running")
@@ -350,6 +404,85 @@ def start_pipeline_job(req: ProjectActionRequest):
     if not runner.start("align", _task):
         raise HTTPException(status_code=409, detail="Another job is already running")
     return {"started": True, "job_type": "align", "count": len(targets)}
+
+
+@app.post("/api/jobs/pipeline")
+def start_full_pipeline_job(req: ProjectActionRequest):
+    """One-click run: sync -> align & QC -> curated export, using the project's settings."""
+    cfg = req.config
+    if not cfg.output_dir:
+        raise HTTPException(status_code=400, detail="output_dir is required")
+    project_dir = cfg.output_dir
+    ws = ProjectWorkspace(cfg.output_dir)
+    ws.save_config(cfg)
+
+    targets = [p for p in cfg.pairs if p.enabled and (req.pair_ids is None or p.id in req.pair_ids)]
+    if not targets:
+        raise HTTPException(status_code=400, detail="No enabled video pairs selected")
+    _validate_targets_before_job(targets)
+
+    # Share of the overall progress bar given to each step
+    sync_end, align_end = 0.15, 0.90
+
+    def _task(emit, is_cancelled):
+        result = {"output_dir": project_dir, "pairs": [], "failed": [], "export": None}
+
+        # 1. Sync (pairs that already have a good sync are reused)
+        emit({"type": "log", "message": f"Step 1/3: syncing {len(targets)} video(s)"})
+        synced, failed = _sync_targets(
+            ws, targets, cfg, _scaled_emit(emit, 0.0, sync_end, "Step 1/3 - "), is_cancelled, reuse_cached=True,
+        )
+        result["failed"].extend(failed)
+        if is_cancelled():
+            return result
+        if not synced:
+            raise RuntimeError("No video could be synced. " + "; ".join(f"{f['name']}: {f['error']}" for f in failed))
+
+        # 2. Align + QC + color variants
+        emit({"type": "log", "message": f"Step 2/3: aligning {len(synced)} video(s)"})
+        aligned_dirs = []
+        n = len(synced)
+        for i, pair in enumerate(synced):
+            if is_cancelled():
+                return result
+            span = align_end - sync_end
+            pair_emit = _scaled_emit(
+                emit, sync_end + span * i / n, sync_end + span * (i + 1) / n, f"Step 2/3 - Align {i+1}/{n} - ",
+            )
+            pair_emit({"type": "progress", "pair_id": pair.id, "stage": "process", "message": pair.name, "progress": 0.0})
+            try:
+                summary = run_align_for_pair(ws, pair, cfg, cancel_check=is_cancelled, emit=pair_emit)
+            except Exception as exc:
+                error = str(exc) or type(exc).__name__
+                result["failed"].append({"pair_id": pair.id, "name": pair.name, "step": "align", "error": error})
+                emit({"type": "log", "level": "error", "message": f"[{i+1}/{n}] Alignment failed for {pair.name}: {error}"})
+                continue
+            result["pairs"].append(summary)
+            emit({"type": "log", "message": f"[{i+1}/{n}] Finished {pair.name}: {summary['counts']}"})
+            if summary["counts"]["kept"] > 0:
+                aligned_dirs.append((pair.name, ws.aligned_dir(pair.name)))
+        if is_cancelled():
+            return result
+        if not aligned_dirs:
+            reasons = "; ".join(f"{f['name']}: {f['error']}" for f in result["failed"])
+            raise RuntimeError("Nothing to export: no frames were kept after alignment and QC. " + reasons)
+
+        # 3. Curate + export
+        export_path = _next_export_dir(ws.root)
+        emit({"type": "log", "message": f"Step 3/3: exporting to {export_path}"})
+        export_emit = _scaled_emit(emit, align_end, 1.0, "Step 3/3 - ")
+
+        def _pcb(msg: str, frac: float):
+            export_emit({"type": "progress", "stage": "export", "message": msg, "progress": frac})
+
+        result["export"] = export_dataset(
+            aligned_dirs, export_path, cfg.align.scale, cfg.curation, progress_cb=_pcb,
+        ).to_dict()
+        return result
+
+    if not runner.start("pipeline", _task):
+        raise HTTPException(status_code=409, detail="Another job is already running")
+    return {"started": True, "job_type": "pipeline", "count": len(targets)}
 
 
 @app.post("/api/jobs/export")

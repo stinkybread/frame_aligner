@@ -11,6 +11,7 @@ import {
   Sliders,
   Sparkles,
   Trash2,
+  Zap,
 } from "lucide-react";
 import { apiJson, browseNative, fmtTime, parseTimeInput } from "../api";
 
@@ -48,6 +49,7 @@ export default function SetupView({
   recordsSummary,
   jobRunning,
   onRunSync,
+  onRunPipeline,
   onGoInspect,
   onOpenProjectModal,
   notify,
@@ -186,6 +188,23 @@ export default function SetupView({
     });
   };
 
+  const enabledCount = config.pairs.filter((p) => p.enabled).length;
+  const allEnabled = config.pairs.length > 0 && enabledCount === config.pairs.length;
+
+  const setAllEnabled = (enabled) => {
+    setConfig((prev) => ({ ...prev, pairs: prev.pairs.map((p) => ({ ...p, enabled })) }));
+  };
+
+  // What a full automated run will produce with the current settings
+  const extraVariants = (config.color.variants || []).filter((v) => v !== "HR");
+  const pipelineSummary = [
+    `${config.align.scale}× scale`,
+    config.color.enable_variants && extraVariants.length ? extraVariants.join(" + ") : "no color variants",
+    config.curation.enable_quality_ranking ? `Pareto top ${Math.round(config.curation.keep_fraction * 100)}%` : "Pareto off",
+    config.curation.enable_tiling ? `${config.curation.hr_tile_size}px tiles` : "tiling off",
+    config.curation.create_validation_set ? `${config.curation.val_size} validation pairs` : "no validation set",
+  ].join(" • ");
+
   const sameFolderWarning = lrFolder.trim() && hrFolder.trim() && normPath(lrFolder) === normPath(hrFolder);
 
   return (
@@ -240,14 +259,28 @@ export default function SetupView({
           </div>
           <div style={{ display: "flex", gap: 8 }}>
             <button
-              className="btn btn-primary"
-              disabled={jobRunning || !config.pairs.some((p) => p.enabled)}
+              className="btn"
+              disabled={jobRunning || !enabledCount}
               onClick={() => onRunSync(null)}
             >
-              <RefreshCw size={14} /> Analyze Sync (All Enabled)
+              <RefreshCw size={14} /> {allEnabled || !enabledCount ? "Sync All" : "Sync Selected"} ({enabledCount})
+            </button>
+            <button
+              className="btn btn-primary"
+              disabled={jobRunning || !enabledCount}
+              onClick={onRunPipeline}
+              title="Sync, align and export every ticked video without stopping"
+            >
+              <Zap size={14} /> Run Full Pipeline ({enabledCount})
             </button>
           </div>
         </div>
+
+        {enabledCount > 0 && (
+          <div style={{ fontSize: 12, color: "var(--text-dim)", marginBottom: 12 }}>
+            <strong style={{ color: "var(--text)" }}>Full pipeline:</strong> sync → align → export, using {pipelineSummary}
+          </div>
+        )}
 
         {/* Folder scanner */}
         <div className="grid-2" style={{ marginBottom: 12 }}>
@@ -315,7 +348,16 @@ export default function SetupView({
             <table className="data-table">
               <thead>
                 <tr>
-                  <th style={{ width: 32 }}>On</th>
+                  <th style={{ width: 32 }}>
+                    <input
+                      type="checkbox"
+                      title={allEnabled ? "Untick all videos" : "Tick all videos"}
+                      aria-label="Select all videos"
+                      checked={allEnabled}
+                      ref={(el) => { if (el) el.indeterminate = enabledCount > 0 && !allEnabled; }}
+                      onChange={(e) => setAllEnabled(e.target.checked)}
+                    />
+                  </th>
                   <th>Pair</th>
                   <th>LR Window (optional)</th>
                   <th>HR Window (optional)</th>

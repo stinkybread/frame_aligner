@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from "react";
-import { Activity, Crop, Play, RefreshCw } from "lucide-react";
+import { Activity, Crop, ListChecks, Play, RefreshCw } from "lucide-react";
 import { apiJson, fmtTime, fmtTimeMs, syncPreviewUrl } from "../api";
 import SyncTimeline from "./SyncTimeline";
 import WipeCompare from "./WipeCompare";
@@ -9,11 +9,36 @@ export default function SyncInspectorView({
   syncMap,
   selectedPairId,
   setSelectedPairId,
-  jobRunning,
+  jobState,
   onRunSync,
   onGoRun,
 }) {
   const pairs = config.pairs || [];
+  const jobRunning = jobState.running;
+
+  // Sync queue: every enabled pair is selected unless the user unticks it here
+  const [unticked, setUnticked] = useState(() => new Set());
+  const queue = pairs.filter((p) => p.enabled);
+  const chosen = queue.filter((p) => !unticked.has(p.id));
+  const allChosen = queue.length > 0 && chosen.length === queue.length;
+  const notSynced = queue.filter((p) => !syncMap[p.id]?.solution?.ok);
+  const lastFailures = !jobRunning && jobState.job_type === "sync" && jobState.result?.output_dir === config.output_dir
+    ? jobState.result.failed || []
+    : [];
+
+  const toggleChosen = (id) => {
+    setUnticked((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+  const chooseOnly = (list) => {
+    const keep = new Set(list.map((p) => p.id));
+    setUnticked(new Set(queue.filter((p) => !keep.has(p.id)).map((p) => p.id)));
+  };
+
   const activePair = pairs.find((p) => p.id === selectedPairId) || pairs[0];
   const syncData = activePair ? syncMap[activePair.id] : null;
   const sol = syncData?.solution;
@@ -76,6 +101,85 @@ export default function SyncInspectorView({
 
   return (
     <div>
+      {/* Batch sync queue */}
+      <div className="card">
+        <div className="card-header">
+          <div>
+            <div className="card-title"><ListChecks size={16} color="var(--accent)" /> Sync Videos</div>
+            <div className="card-sub">All videos are ticked by default. Click a name to inspect it below.</div>
+          </div>
+          <div style={{ display: "flex", gap: 8 }}>
+            {notSynced.length > 0 && notSynced.length < queue.length && (
+              <button className="btn" disabled={jobRunning} onClick={() => chooseOnly(notSynced)}>
+                Select Unsynced ({notSynced.length})
+              </button>
+            )}
+            <button
+              className="btn btn-primary"
+              disabled={jobRunning || !chosen.length}
+              onClick={() => onRunSync(chosen.map((p) => p.id))}
+            >
+              <RefreshCw size={13} /> {allChosen || !chosen.length ? "Sync All" : "Sync Selected"} ({chosen.length})
+            </button>
+          </div>
+        </div>
+
+        {queue.length === 0 ? (
+          <div style={{ fontSize: 12.5, color: "var(--text-dim)" }}>
+            No videos are ticked in <strong>1. Sources & Setup</strong>.
+          </div>
+        ) : (
+          <div style={{ maxHeight: 260, overflowY: "auto" }}>
+            <table className="data-table">
+              <thead>
+                <tr>
+                  <th style={{ width: 32 }}>
+                    <input
+                      type="checkbox"
+                      aria-label="Select all videos to sync"
+                      checked={allChosen}
+                      ref={(el) => { if (el) el.indeterminate = chosen.length > 0 && !allChosen; }}
+                      onChange={(e) => chooseOnly(e.target.checked ? queue : [])}
+                    />
+                  </th>
+                  <th>Video</th>
+                  <th style={{ width: 200 }}>Sync Status</th>
+                </tr>
+              </thead>
+              <tbody>
+                {queue.map((p) => {
+                  const ps = syncMap[p.id]?.solution;
+                  const failure = lastFailures.find((f) => f.pair_id === p.id);
+                  const isSyncing = jobRunning && jobState.stage === "sync" && jobState.pair_id === p.id;
+                  return (
+                    <tr key={p.id}>
+                      <td>
+                        <input type="checkbox" aria-label={`Sync ${p.name}`} checked={!unticked.has(p.id)} onChange={() => toggleChosen(p.id)} />
+                      </td>
+                      <td style={{ cursor: "pointer" }} onClick={() => setSelectedPairId(p.id)}>
+                        <span style={{ fontWeight: 600, color: p.id === activePair?.id ? "var(--accent)" : undefined }}>{p.name}</span>
+                        {failure && <div style={{ fontSize: 11, color: "var(--red)", marginTop: 2 }}>{failure.error}</div>}
+                      </td>
+                      <td>
+                        {isSyncing ? (
+                          <span className="badge badge-info">Syncing…</span>
+                        ) : failure || (ps && !ps.ok) ? (
+                          <span className="badge badge-err">FAILED</span>
+                        ) : ps?.ok ? (
+                          <span className="badge badge-ok">OK • {((ps.time_map?.confidence || 0) * 100).toFixed(0)}%</span>
+                        ) : (
+                          <span className="badge badge-dim">Not synced</span>
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+
       {/* Header selector */}
       <div className="card">
         <div className="card-header" style={{ marginBottom: 0 }}>
@@ -89,7 +193,7 @@ export default function SyncInspectorView({
           </div>
           <div style={{ display: "flex", gap: 8 }}>
             <button className="btn" disabled={jobRunning} onClick={() => onRunSync([activePair.id])}>
-              <RefreshCw size={13} /> Re-Analyze Sync
+              <RefreshCw size={13} /> Sync This Video
             </button>
             {sol?.ok && (
               <button className="btn btn-primary" onClick={onGoRun}>

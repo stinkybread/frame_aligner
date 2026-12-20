@@ -111,8 +111,8 @@ const DEFAULT_CONFIG = {
     edge_std_threshold: 4.0,
   },
   color: {
-    enable_variants: false,
-    variants: ["HR"],
+    enable_variants: true,
+    variants: ["HR", "LR_HRColor"],
     method: "coupled_regrade",
     preserve_luminance: false,
     edge_drop: 0.25,
@@ -121,7 +121,7 @@ const DEFAULT_CONFIG = {
   curation: {
     naming_scheme: "prefixed",
     generate_manifest: true,
-    enable_quality_ranking: false,
+    enable_quality_ranking: true,
     keep_fraction: 0.8,
     ranking_method: "soft_pareto",
     weight_edge_sharpness: 2.0,
@@ -129,7 +129,7 @@ const DEFAULT_CONFIG = {
     weight_blockiness: 1.0,
     weight_ringing: 1.0,
     weight_noise: 1.0,
-    enable_tiling: false,
+    enable_tiling: true,
     tile_mode: "sharpness_nms",
     hr_tile_size: 512,
     tile_stride: 64,
@@ -173,6 +173,7 @@ export default function App() {
   const toastTimer = useRef(null);
   const autosaveTimer = useRef(null);
   const skipNextAutosave = useRef(true);
+  const mainPaneRef = useRef(null);
 
   const notify = (text, isError = false) => {
     setToast({ text, isError });
@@ -222,7 +223,7 @@ export default function App() {
             setJobState(msg.state);
             setLogs((prev) => [...prev.slice(-200), { message: `Started ${msg.job_type} job` }]);
           } else if (msg.type === "progress") {
-            setJobState((prev) => ({ ...prev, running: true, stage: msg.stage, progress: msg.progress, message: msg.message }));
+            setJobState((prev) => ({ ...prev, running: true, pair_id: msg.pair_id, stage: msg.stage, progress: msg.progress, message: msg.message }));
             if (msg.counts) setLiveCounts(msg.counts);
             if (msg.sampling) setLiveSampling(msg.sampling);
           } else if (msg.type === "log") {
@@ -241,7 +242,30 @@ export default function App() {
               setLastExportResult(msg.result);
               notify("Dataset export complete!");
             } else if (msg.job_type === "sync") {
-              notify("Sync analysis complete!");
+              const ok = msg.result?.synced?.length || 0;
+              const bad = msg.result?.failed || [];
+              if (msg.cancelled) notify(`Sync cancelled (${ok} finished).`);
+              else if (bad.length) notify(`Synced ${ok} of ${ok + bad.length}. Failed: ${bad.map((f) => f.name).join(", ")}`, true);
+              else notify(`Sync complete: ${ok} video${ok === 1 ? "" : "s"}.`);
+            } else if (msg.job_type === "pipeline") {
+              const done = msg.result?.pairs || [];
+              const bad = msg.result?.failed || [];
+              setRecordsSummary((prev) => {
+                const next = { ...prev };
+                done.forEach((p) => {
+                  next[p.pair_name] = {
+                    total: p.counts.matched,
+                    kept: p.counts.kept,
+                    quarantined: p.counts.quarantined,
+                    failed: p.counts.align_failed,
+                  };
+                });
+                return next;
+              });
+              if (msg.result?.export) setLastExportResult(msg.result.export);
+              if (msg.cancelled) notify("Full pipeline cancelled.");
+              else if (bad.length) notify(`Pipeline finished. Skipped: ${bad.map((f) => f.name).join(", ")}`, true);
+              else notify("Full pipeline complete. Dataset exported!");
             } else if (msg.job_type === "align") {
               notify(msg.cancelled ? "Alignment job cancelled." : "Alignment pipeline complete!");
             }
@@ -310,7 +334,7 @@ export default function App() {
         method: "POST",
         body: JSON.stringify({ config, pair_ids: pairIds }),
       });
-      if (pairIds?.length) setSelectedPairId(pairIds[0]);
+      if (pairIds?.length === 1) setSelectedPairId(pairIds[0]);
       setTab("sync");
     } catch (e) {
       notify(e.message, true);
@@ -334,6 +358,32 @@ export default function App() {
     } catch (e) {
       notify(e.message, true);
     }
+  };
+
+  // One click: sync -> align & QC -> export with the project's current settings
+  const handleRunPipeline = async () => {
+    if (!projectReady || !config.output_dir) {
+      setProjectModalOpen(true);
+      return;
+    }
+    setRecentPairs([]);
+    setLiveCounts({});
+    setLiveSampling({});
+    setLastExportResult(null);
+    try {
+      await apiJson("/api/jobs/pipeline", {
+        method: "POST",
+        body: JSON.stringify({ config, pair_ids: null }),
+      });
+      setTab("run");
+    } catch (e) {
+      notify(e.message, true);
+    }
+  };
+
+  const goHome = () => {
+    setTab("setup");
+    if (mainPaneRef.current) mainPaneRef.current.scrollTop = 0;
   };
 
   const handleStartExport = async (exportDir) => {
@@ -360,10 +410,10 @@ export default function App() {
     <div className="app-shell">
       {/* Top Bar */}
       <header className="topbar">
-        <div className="brand">
-          <div className="brand-dot"><Layers size={15} /></div>
+        <button type="button" className="brand" onClick={goHome} title="Back to Sources & Setup">
+          <span className="brand-dot"><Layers size={15} /></span>
           <span>FrameAligner</span>
-        </div>
+        </button>
 
         {/* Prominent Project Switcher Pill */}
         <button className="project-switcher-btn" onClick={() => setProjectModalOpen(true)} title="Switch or create a project">
@@ -433,7 +483,7 @@ export default function App() {
         </aside>
 
         {/* Main Active Pane */}
-        <main className="main-pane">
+        <main className="main-pane" ref={mainPaneRef}>
           {tab === "setup" && (
             <SetupView
               config={config}
@@ -446,6 +496,7 @@ export default function App() {
               recordsSummary={recordsSummary}
               jobRunning={jobState.running}
               onRunSync={handleRunSync}
+              onRunPipeline={handleRunPipeline}
               onGoInspect={(pid) => { setSelectedPairId(pid); setTab("sync"); }}
               onOpenProjectModal={() => setProjectModalOpen(true)}
               notify={notify}
@@ -458,7 +509,7 @@ export default function App() {
               syncMap={syncMap}
               selectedPairId={selectedPairId}
               setSelectedPairId={setSelectedPairId}
-              jobRunning={jobState.running}
+              jobState={jobState}
               onRunSync={handleRunSync}
               onGoRun={() => setTab("run")}
             />
@@ -473,6 +524,8 @@ export default function App() {
               recentPairs={recentPairs}
               logs={logs}
               onStartRun={handleStartRun}
+              onRunPipeline={handleRunPipeline}
+              onGoReview={() => setTab("review")}
               onCancel={handleCancel}
               onOpenReview={(pairName, filename) => {
                 setReviewTarget({ pairName, filename });

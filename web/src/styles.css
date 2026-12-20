@@ -32,7 +32,8 @@ html, body, #root { height: 100%; margin: 0; background: var(--bg); color: var(-
   height: 54px; flex-shrink: 0; display: flex; align-items: center; gap: 14px;
   padding: 0 18px; background: var(--bg-elev); border-bottom: 1px solid var(--border);
 }
-.brand { display: flex; align-items: center; gap: 9px; font-weight: 700; font-size: 15px; letter-spacing: -0.02em; white-space: nowrap; }
+.brand { background: none; border: none; padding: 4px 6px; margin-left: -6px; border-radius: 8px; color: inherit; font-family: inherit; cursor: pointer; display: flex; align-items: center; gap: 9px; font-weight: 700; font-size: 15px; letter-spacing: -0.02em; white-space: nowrap; }
+.brand:hover { background: var(--bg-hover); }
 .brand-dot { width: 26px; height: 26px; border-radius: 7px; background: linear-gradient(135deg, #38bdf8, #6366f1); display: grid; place-items: center; color: #06101d; }
 .workspace-bar { display: flex; align-items: center; gap: 6px; flex: 1; max-width: 560px; }
 .workspace-bar input { flex: 1; }
