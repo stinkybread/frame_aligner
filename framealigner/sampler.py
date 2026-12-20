@@ -1,0 +1,430 @@
+"""
+Single-Pass LR Sampler + Sliding-Window Exact HR Frame Matcher + Live 3-Frame Blend Gate.
+
+Eliminates SRDC9's Stage 2 (Scene Calibration) and massive 1_EXTRACTED disk dump:
+  1. Scans ONLY LR in-memory (scene-change or fixed-interval).
+  2. Rejects low-info (blank/fade/flat) and duplicate (64-bit DCT pHash) frames in RAM.
+  3. For each surviving LR frame, looks up HR inside a sliding RAM buffer around TimeMap(t_lr):
+       - Coarse shift-tolerant blurred NCC (128x72)
+       - Fine local p95-block residual disambiguation (320x180, catches mouth-flaps / eye blinks)
+       - Live 3-frame temporal blend gate (tests alpha*H[j] + (1-alpha)*H[j+-1] in RAM)
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Callable, Iterator, List, Optional, Tuple
+
+import av
+import cv2
+import numpy as np
+
+from .config import SamplingConfig
+from .sync import TimeMap
+from .utils import compute_phash, hamming_distance_vec
+from .video import (
+    BufferedFrame,
+    DeinterlaceGraph,
+    FrameTransform,
+    SlidingVideoReader,
+    VideoInfo,
+    extract_luma_plane,
+    frame_to_bgr,
+)
+
+
+@dataclass
+class MatchedFramePair:
+    index: int
+    t_lr: float
+    t_hr: float
+    coarse_ncc: float
+    fine_p95_err: float
+    blend_gain: float
+    blend_alpha: float
+    is_live_blended: bool
+    lr_bgr: np.ndarray
+    hr_bgr: np.ndarray
+
+
+@dataclass
+class SamplingStats:
+    lr_scanned: int = 0
+    lr_candidates: int = 0
+    dropped_low_info: int = 0
+    dropped_duplicate: int = 0
+    matched: int = 0
+    unmatched: int = 0
+    live_blend_rejected: int = 0
+
+    def to_dict(self) -> dict:
+        return {
+            "lr_scanned": self.lr_scanned,
+            "lr_candidates": self.lr_candidates,
+            "dropped_low_info": self.dropped_low_info,
+            "dropped_duplicate": self.dropped_duplicate,
+            "matched": self.matched,
+            "unmatched": self.unmatched,
+            "live_blend_rejected": self.live_blend_rejected,
+        }
+
+
+# ============================================================================
+# IN-MEMORY FILTERS (LOW-INFO & SCENE CHANGE)
+# ============================================================================
+
+def is_low_info_luma(y: np.ndarray, cfg: SamplingConfig) -> bool:
+    """Fast downscaled variance + |Laplacian| check to reject blanks/fades/smooth skies."""
+    if not cfg.enable_low_info_filter:
+        return False
+    work_h = 256
+    if y.shape[0] > work_h:
+        sc = work_h / y.shape[0]
+        small = cv2.resize(y, (max(1, int(round(y.shape[1] * sc))), work_h), interpolation=cv2.INTER_AREA)
+    else:
+        small = y
+    var = float(np.var(small))
+    low_var = var < cfg.low_info_variance_min
+    if cfg.low_info_detail_min <= 0:
+        return low_var
+    lap = float(np.mean(np.abs(cv2.Laplacian(small, cv2.CV_32F))))
+    low_det = lap < cfg.low_info_detail_min
+    return (low_var and low_det) if cfg.low_info_require_both else (low_var or low_det)
+
+
+def _scene_change_score(prev_small: np.ndarray, cur_small: np.ndarray) -> float:
+    """
+    Fast normalized scene-cut score in [0, 1] combining mean abs luma difference
+    and 32-bin histogram L1 distance (robust to noise and compression shimmer).
+    """
+    mad = float(np.mean(np.abs(cur_small.astype(np.float32) - prev_small.astype(np.float32)))) / 255.0
+    h1 = cv2.calcHist([prev_small], [0], None, [32], [0, 256]).ravel()
+    h2 = cv2.calcHist([cur_small], [0], None, [32], [0, 256]).ravel()
+    h1 /= (h1.sum() + 1e-6)
+    h2 /= (h2.sum() + 1e-6)
+    hist_d = 0.5 * float(np.sum(np.abs(h1 - h2)))
+    return float(min(1.0, 0.55 * (mad * 3.0) + 0.45 * hist_d))
+
+
+# ============================================================================
+# COARSE + FINE HR MATCHING + LIVE 3-FRAME BLEND GATE
+# ============================================================================
+
+def _prep_coarse(y: np.ndarray) -> np.ndarray:
+    g = cv2.resize(y, (128, 72), interpolation=cv2.INTER_AREA)
+    return cv2.GaussianBlur(g, (0, 0), 1.0)
+
+
+def _prep_fine(y: np.ndarray) -> np.ndarray:
+    g = cv2.resize(y, (320, 180), interpolation=cv2.INTER_AREA).astype(np.float32)
+    return cv2.GaussianBlur(g, (0, 0), 0.8)
+
+
+def _align_gain_and_shift(hr_f: np.ndarray, lr_f: np.ndarray) -> np.ndarray:
+    """Quick integer translation + linear luma gain/offset mapping hr_f -> lr_f."""
+    pad_y, pad_x = 6, 8
+    hp = cv2.copyMakeBorder(hr_f, pad_y, pad_y, pad_x, pad_x, cv2.BORDER_REPLICATE)
+    res = cv2.matchTemplate(hp, lr_f, cv2.TM_CCOEFF_NORMED)
+    _, _, _, loc = cv2.minMaxLoc(res)
+    dx, dy = loc[0] - pad_x, loc[1] - pad_y
+    M = np.float32([[1.0, 0.0, -dx], [0.0, 1.0, -dy]])
+    hs = cv2.warpAffine(hr_f, M, (lr_f.shape[1], lr_f.shape[0]), borderMode=cv2.BORDER_REPLICATE)
+    var_h = float(np.var(hs))
+    if var_h > 1e-3:
+        cov = float(np.cov(hs.ravel(), lr_f.ravel(), bias=True)[0, 1])
+        a = float(np.clip(cov / var_h, 0.3, 3.0))
+        b = float(lr_f.mean() - a * hs.mean())
+        return a * hs + b
+    return hs
+
+
+def match_lr_in_hr_window(
+    lr_luma: np.ndarray,
+    expected_hr_t: float,
+    hr_frames: List[BufferedFrame],
+    cfg: SamplingConfig,
+) -> Optional[Tuple[BufferedFrame, float, float, float, float, bool]]:
+    """
+    Find exact best HR frame in `hr_frames` for `lr_luma`:
+      1. Coarse shift-tolerant NCC (128x72)
+      2. Fine 95th-percentile local-block residual within +-fine_radius_frames
+         (with gentle preference for expected_hr_t on tied static anime holds)
+      3. Live 3-frame temporal blend test against H[best-1] and H[best+1]
+
+    Returns (best_frame, coarse_ncc, fine_p95_err, blend_gain, blend_alpha, is_blended)
+    or None if no candidate passes match_min_ncc.
+    """
+    if not hr_frames:
+        return None
+
+    lc = _prep_coarse(lr_luma)
+    if float(lc.std()) < 6.0:
+        return None
+    lp = cv2.copyMakeBorder(lc, 3, 3, 5, 5, cv2.BORDER_REPLICATE)
+
+    scores = np.empty(len(hr_frames), dtype=np.float32)
+    for i, bf in enumerate(hr_frames):
+        hc = _prep_coarse(bf.luma)
+        if float(hc.std()) < 6.0:
+            scores[i] = 0.0
+        else:
+            v = float(cv2.matchTemplate(lp, hc, cv2.TM_CCOEFF_NORMED).max())
+            scores[i] = v if np.isfinite(v) else 0.0
+
+    best_coarse_i = int(scores.argmax())
+    peak_ncc = float(scores[best_coarse_i])
+    if peak_ncc < cfg.match_min_ncc:
+        return None
+
+    # Gather fine disambiguation neighborhood: +-fine_radius around peak, plus any near-peak ties
+    r = max(1, cfg.fine_radius_frames)
+    lo = max(0, best_coarse_i - r)
+    hi = min(len(hr_frames), best_coarse_i + r + 1)
+    cand_indices = list(range(lo, hi))
+
+    lf = _prep_fine(lr_luma)
+    fine_cache = {}
+    ranked = []
+    for idx in cand_indices:
+        if float(scores[idx]) < peak_ncc - 0.06:
+            continue
+        hf_al = _align_gain_and_shift(_prep_fine(hr_frames[idx].luma), lf)
+        fine_cache[idx] = hf_al
+        err_map = np.abs(lf - hf_al)
+        blk_err = cv2.blur(err_map, (20, 20))[10:-10, 10:-10]
+        p95 = float(np.percentile(blk_err, 95))
+        # Tiny tie-breaker (0.15 intensity units per second away from predicted clock)
+        # so identical static anime cel holds pick the frame closest to the local offset.
+        clock_tie = 0.15 * min(2.0, abs(hr_frames[idx].pts - expected_hr_t))
+        ranked.append((p95 + clock_tie, p95, idx))
+
+    if not ranked:
+        best_j = best_coarse_i
+        best_p95 = 0.0
+        h_best = _align_gain_and_shift(_prep_fine(hr_frames[best_j].luma), lf)
+    else:
+        ranked.sort(key=lambda x: x[0])
+        _, best_p95, best_j = ranked[0]
+        h_best = fine_cache[best_j]
+
+    # Live 3-frame temporal blend gate (in RAM!)
+    blend_gain = 1.0
+    blend_alpha = 0.0
+    is_blended = False
+    if cfg.enable_live_blend_gate:
+        crop_sl = (slice(10, -10), slice(10, -10))
+        res_l = lf[crop_sl] - h_best[crop_sl]
+        base_mse = float(np.mean(res_l * res_l))
+        if base_mse > 4.0:
+            for nb in (best_j - 1, best_j + 1):
+                if 0 <= nb < len(hr_frames):
+                    nb_al = fine_cache.get(nb)
+                    if nb_al is None:
+                        nb_al = _align_gain_and_shift(_prep_fine(hr_frames[nb].luma), lf)
+                    diff_h = nb_al[crop_sl] - h_best[crop_sl]
+                    denom = float(np.sum(diff_h * diff_h))
+                    # Only test if neighbor actually differs significantly (not a held cel!)
+                    if denom / diff_h.size > 6.0:
+                        alpha = float(np.clip(np.sum(res_l * diff_h) / (denom + 1e-6), 0.0, 1.0))
+                        if cfg.live_blend_min_alpha <= alpha <= (1.0 - cfg.live_blend_min_alpha):
+                            mix_mse = float(np.mean((res_l - alpha * diff_h) ** 2))
+                            gain = base_mse / (mix_mse + 1e-6)
+                            if gain > blend_gain:
+                                blend_gain = gain
+                                blend_alpha = alpha
+        if blend_gain >= cfg.live_blend_gain_threshold and blend_alpha >= cfg.live_blend_min_alpha:
+            is_blended = True
+
+    return (
+        hr_frames[best_j],
+        float(scores[best_j]),
+        best_p95,
+        blend_gain,
+        blend_alpha,
+        is_blended,
+    )
+
+
+# ============================================================================
+# STREAMING SINGLE-PASS SAMPLER + MATCHER
+# ============================================================================
+
+def stream_matched_pairs(
+    lr_info: VideoInfo,
+    hr_info: VideoInfo,
+    lr_transform: FrameTransform,
+    hr_transform: FrameTransform,
+    time_map: TimeMap,
+    cfg: SamplingConfig,
+    lr_start: Optional[float] = None,
+    lr_end: Optional[float] = None,
+    hr_start: Optional[float] = None,
+    hr_end: Optional[float] = None,
+    cancel_check: Optional[Callable[[], bool]] = None,
+    progress_cb: Optional[Callable[[float, SamplingStats], None]] = None,
+) -> Iterator[Tuple[MatchedFramePair, SamplingStats]]:
+    """
+    Stream exact matched (LR, HR) BGR pairs in a single forward pass over LR,
+    using a sliding RAM window on HR. Never writes raw extracted frames to disk.
+    """
+    ls = lr_start if lr_start is not None else 0.0
+    le = lr_end if lr_end is not None else lr_info.duration
+    hs = hr_start if hr_start is not None else 0.0
+    he = hr_end if hr_end is not None else hr_info.duration
+    span = max(1.0, le - ls)
+
+    stats = SamplingStats()
+    seen_hashes: List[np.uint64] = []
+    seen_hashes_arr = np.empty(0, dtype=np.uint64)
+
+    # Small rolling offset refinement for micro-drift inside a segment
+    local_delta = 0.0
+    consecutive_misses = 0
+    pair_idx = 0
+
+    with av.open(lr_info.path) as c_lr, SlidingVideoReader(hr_info.path, hr_transform, max_buffer_sec=14.0) as hr_reader:
+        s_lr = c_lr.streams.video[0]
+        s_lr.codec_context.thread_type = "AUTO"
+        tb_lr = float(s_lr.time_base)
+
+        deint_lr: Optional[DeinterlaceGraph] = None
+        if lr_transform.deinterlace:
+            try:
+                deint_lr = DeinterlaceGraph(s_lr, lr_transform.deinterlace_filter)
+            except Exception:
+                deint_lr = None
+
+        if ls > 0:
+            c_lr.seek(int(ls / tb_lr), stream=s_lr, backward=True, any_frame=False)
+
+        prev_scene_small: Optional[np.ndarray] = None
+        last_selected_t = -1e9
+        next_interval_t = ls
+
+        for raw_frame in c_lr.decode(s_lr):
+            if cancel_check and cancel_check():
+                break
+
+            frames = deint_lr.push_pull(raw_frame) if deint_lr is not None else [raw_frame]
+            for f in frames:
+                if f.pts is None:
+                    continue
+                ft = float(f.pts * tb_lr)
+                if ft < ls - 0.02:
+                    continue
+                if ft > le + 0.02:
+                    return
+
+                stats.lr_scanned += 1
+                lr_y = lr_transform.apply(extract_luma_plane(f))
+
+                # Decide whether this LR frame is a candidate
+                selected = False
+                if cfg.mode == "interval":
+                    if ft >= next_interval_t:
+                        selected = True
+                        next_interval_t = ft + max(0.05, cfg.interval_sec)
+                else:
+                    cur_small = cv2.resize(lr_y, (128, 72), interpolation=cv2.INTER_AREA)
+                    if prev_scene_small is None:
+                        selected = True
+                    else:
+                        sc_diff = _scene_change_score(prev_scene_small, cur_small)
+                        if sc_diff >= cfg.scene_threshold and (ft - last_selected_t) >= cfg.min_scene_gap_sec:
+                            selected = True
+                    prev_scene_small = cur_small
+
+                if not selected:
+                    if progress_cb and stats.lr_scanned % 120 == 0:
+                        progress_cb(min(1.0, (ft - ls) / span), stats)
+                    continue
+
+                last_selected_t = ft
+                stats.lr_candidates += 1
+
+                # 1. In-memory low-info filter
+                if is_low_info_luma(lr_y, cfg):
+                    stats.dropped_low_info += 1
+                    continue
+
+                # 2. In-memory vectorized 64-bit DCT pHash deduplication
+                if cfg.phash_dedupe_threshold >= 0:
+                    h_val = compute_phash(lr_y)
+                    if seen_hashes_arr.size > 0:
+                        if int(hamming_distance_vec(h_val, seen_hashes_arr).min()) < cfg.phash_dedupe_threshold:
+                            stats.dropped_duplicate += 1
+                            continue
+                    seen_hashes.append(h_val)
+                    # Rebuild contiguous uint64 array periodically (tiny cost)
+                    seen_hashes_arr = np.array(seen_hashes, dtype=np.uint64)
+
+                # 3. Predict HR timestamp via piecewise TimeMap + subtle local tracking
+                pred_hr = time_map.lr_to_hr(ft) + local_delta
+                if pred_hr < hs - 2.0 or pred_hr > he + 2.0:
+                    stats.unmatched += 1
+                    continue
+
+                # Widen search window automatically if a brief unmapped micro-edit happens
+                win = cfg.hr_window_sec
+                if consecutive_misses >= 3:
+                    win = max(win, 5.0)
+                if consecutive_misses >= 8:
+                    win = max(win, 12.0)
+
+                hr_frames = hr_reader.get_window(pred_hr, win)
+                match = match_lr_in_hr_window(lr_y, pred_hr, hr_frames, cfg)
+
+                if match is None:
+                    # Retry with wider window around raw time_map (resetting local_delta)
+                    if abs(local_delta) > 0.4:
+                        hr_frames = hr_reader.get_window(time_map.lr_to_hr(ft), max(win, 4.0))
+                        match = match_lr_in_hr_window(lr_y, time_map.lr_to_hr(ft), hr_frames, cfg)
+
+                if match is None:
+                    stats.unmatched += 1
+                    consecutive_misses += 1
+                    continue
+
+                best_bf, coarse_ncc, fine_p95, blend_gain, blend_alpha, is_blended = match
+                consecutive_misses = 0
+
+                # Smoothly track small local drift (clamped to +-3s from piecewise map)
+                raw_err = best_bf.pts - time_map.lr_to_hr(ft)
+                if abs(raw_err) <= 3.0 and coarse_ncc >= 0.82:
+                    local_delta = 0.7 * local_delta + 0.3 * raw_err
+
+                if is_blended:
+                    stats.live_blend_rejected += 1
+                    continue
+
+                # Check HR low-info too before converting BGR
+                if is_low_info_luma(best_bf.luma, cfg):
+                    stats.dropped_low_info += 1
+                    continue
+
+                # Decode full-quality BGR ONLY for verified surviving pairs!
+                lr_bgr = lr_transform.apply(
+                    frame_to_bgr(f, chroma_lanczos=lr_transform.chroma_lanczos, tonemap_hdr=lr_transform.tonemap_hdr)
+                )
+                hr_bgr = best_bf.get_bgr()
+
+                pair_idx += 1
+                stats.matched += 1
+                pair = MatchedFramePair(
+                    index=pair_idx,
+                    t_lr=ft,
+                    t_hr=best_bf.pts,
+                    coarse_ncc=coarse_ncc,
+                    fine_p95_err=fine_p95,
+                    blend_gain=blend_gain,
+                    blend_alpha=blend_alpha,
+                    is_live_blended=is_blended,
+                    lr_bgr=lr_bgr,
+                    hr_bgr=hr_bgr,
+                )
+                if progress_cb:
+                    progress_cb(min(1.0, (ft - ls) / span), stats)
+                yield pair, stats
+
+                if cfg.max_frames_per_pair > 0 and stats.matched >= cfg.max_frames_per_pair:
+                    return

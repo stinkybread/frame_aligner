@@ -1,0 +1,10 @@
+# Built or downloaded, never edited by hand
+node_modules/
+__pycache__/
+*.pyc
+
+# Safety copies made before big changes
+backups/
+
+# Leftovers from interrupted saves
+*.tmp
