@@ -247,7 +247,8 @@ export default function App() {
               if (msg.cancelled) notify(`Sync cancelled (${ok} finished).`);
               else if (bad.length) notify(`Synced ${ok} of ${ok + bad.length}. Failed: ${bad.map((f) => f.name).join(", ")}`, true);
               else notify(`Sync complete: ${ok} video${ok === 1 ? "" : "s"}.`);
-            } else if (msg.job_type === "pipeline") {
+            } else if (msg.job_type === "pipeline" || msg.job_type === "align") {
+              const isFull = msg.job_type === "pipeline";
               const done = msg.result?.pairs || [];
               const bad = msg.result?.failed || [];
               setRecordsSummary((prev) => {
@@ -263,11 +264,9 @@ export default function App() {
                 return next;
               });
               if (msg.result?.export) setLastExportResult(msg.result.export);
-              if (msg.cancelled) notify("Full pipeline cancelled.");
-              else if (bad.length) notify(`Pipeline finished. Skipped: ${bad.map((f) => f.name).join(", ")}`, true);
-              else notify("Full pipeline complete. Dataset exported!");
-            } else if (msg.job_type === "align") {
-              notify(msg.cancelled ? "Alignment job cancelled." : "Alignment pipeline complete!");
+              if (msg.cancelled) notify(isFull ? "Full pipeline cancelled." : "Alignment cancelled.");
+              else if (bad.length) notify(`${isFull ? "Pipeline" : "Alignment"} finished. Failed and skipped: ${bad.map((f) => f.name).join(", ")}`, true);
+              else notify(isFull ? "Full pipeline complete. Dataset exported!" : "Alignment complete!");
             }
           } else if (msg.type === "error") {
             setJobState(msg.state);

@@ -340,8 +340,38 @@ def _sync_targets(ws, targets, cfg, emit, is_cancelled, reuse_cached=False):
             synced.append(pair)
         else:
             failed.append({"pair_id": pair.id, "name": pair.name, "step": "sync", "error": error})
-            emit({"type": "log", "level": "error", "message": f"{tag} Sync failed for {pair.name}: {error}"})
+            emit({"type": "log", "level": "error", "message": f"{tag} Sync failed for {pair.name}, skipping it: {error}"})
     return synced, failed
+
+
+def _align_targets(ws, targets, cfg, emit, is_cancelled):
+    """
+    Align every target in order. A video that fails is logged and skipped so it
+    never stops the rest of the batch. Returns (summaries, failed).
+    """
+    summaries, failed = [], []
+    n = len(targets)
+    for i, pair in enumerate(targets):
+        if is_cancelled():
+            break
+        tag = f"[{i+1}/{n}]"
+        emit({"type": "log", "message": f"{tag} Running alignment pipeline on {pair.name}..."})
+        pair_emit = _scaled_emit(emit, i / n, (i + 1) / n, prefix=f"Align {i+1}/{n} - ")
+        pair_emit({"type": "progress", "pair_id": pair.id, "stage": "process", "message": pair.name, "progress": 0.0})
+        try:
+            summary = run_align_for_pair(ws, pair, cfg, cancel_check=is_cancelled, emit=pair_emit)
+        except Exception as exc:
+            error = str(exc) or type(exc).__name__
+            failed.append({"pair_id": pair.id, "name": pair.name, "step": "align", "error": error})
+            emit({"type": "log", "level": "error", "message": f"{tag} Alignment failed for {pair.name}, skipping it: {error}"})
+            continue
+        summaries.append(summary)
+        emit({"type": "log", "message": f"{tag} Finished {pair.name}: {summary['counts']}"})
+    return summaries, failed
+
+
+def _failure_text(failed) -> str:
+    return "; ".join(f"{f['name']}: {f['error']}" for f in failed)
 
 
 def _next_export_dir(root: Path) -> Path:
@@ -382,6 +412,7 @@ def start_pipeline_job(req: ProjectActionRequest):
     cfg = req.config
     if not cfg.output_dir:
         raise HTTPException(status_code=400, detail="output_dir is required")
+    project_dir = cfg.output_dir
     ws = ProjectWorkspace(cfg.output_dir)
     ws.save_config(cfg)
 
@@ -391,15 +422,10 @@ def start_pipeline_job(req: ProjectActionRequest):
     _validate_targets_before_job(targets)
 
     def _task(emit, is_cancelled):
-        summaries = []
-        for i, pair in enumerate(targets):
-            if is_cancelled():
-                break
-            emit({"type": "log", "message": f"[{i+1}/{len(targets)}] Running alignment pipeline on {pair.name}..."})
-            s = run_align_for_pair(ws, pair, cfg, cancel_check=is_cancelled, emit=emit)
-            summaries.append(s)
-            emit({"type": "log", "message": f"Finished {pair.name}: {s['counts']}"})
-        return summaries
+        summaries, failed = _align_targets(ws, targets, cfg, emit, is_cancelled)
+        if failed and not summaries and not is_cancelled():
+            raise RuntimeError("No video could be aligned. " + _failure_text(failed))
+        return {"output_dir": project_dir, "pairs": summaries, "failed": failed}
 
     if not runner.start("align", _task):
         raise HTTPException(status_code=409, detail="Another job is already running")
@@ -436,36 +462,22 @@ def start_full_pipeline_job(req: ProjectActionRequest):
         if is_cancelled():
             return result
         if not synced:
-            raise RuntimeError("No video could be synced. " + "; ".join(f"{f['name']}: {f['error']}" for f in failed))
+            raise RuntimeError("No video could be synced. " + _failure_text(failed))
 
         # 2. Align + QC + color variants
         emit({"type": "log", "message": f"Step 2/3: aligning {len(synced)} video(s)"})
-        aligned_dirs = []
-        n = len(synced)
-        for i, pair in enumerate(synced):
-            if is_cancelled():
-                return result
-            span = align_end - sync_end
-            pair_emit = _scaled_emit(
-                emit, sync_end + span * i / n, sync_end + span * (i + 1) / n, f"Step 2/3 - Align {i+1}/{n} - ",
-            )
-            pair_emit({"type": "progress", "pair_id": pair.id, "stage": "process", "message": pair.name, "progress": 0.0})
-            try:
-                summary = run_align_for_pair(ws, pair, cfg, cancel_check=is_cancelled, emit=pair_emit)
-            except Exception as exc:
-                error = str(exc) or type(exc).__name__
-                result["failed"].append({"pair_id": pair.id, "name": pair.name, "step": "align", "error": error})
-                emit({"type": "log", "level": "error", "message": f"[{i+1}/{n}] Alignment failed for {pair.name}: {error}"})
-                continue
-            result["pairs"].append(summary)
-            emit({"type": "log", "message": f"[{i+1}/{n}] Finished {pair.name}: {summary['counts']}"})
-            if summary["counts"]["kept"] > 0:
-                aligned_dirs.append((pair.name, ws.aligned_dir(pair.name)))
+        summaries, failed = _align_targets(
+            ws, synced, cfg, _scaled_emit(emit, sync_end, align_end, "Step 2/3 - "), is_cancelled,
+        )
+        result["pairs"] = summaries
+        result["failed"].extend(failed)
         if is_cancelled():
             return result
+        aligned_dirs = [(x["pair_name"], ws.aligned_dir(x["pair_name"])) for x in summaries if x["counts"]["kept"] > 0]
         if not aligned_dirs:
-            reasons = "; ".join(f"{f['name']}: {f['error']}" for f in result["failed"])
-            raise RuntimeError("Nothing to export: no frames were kept after alignment and QC. " + reasons)
+            raise RuntimeError(
+                "Nothing to export: no frames were kept after alignment and QC. " + _failure_text(result["failed"])
+            )
 
         # 3. Curate + export
         export_path = _next_export_dir(ws.root)

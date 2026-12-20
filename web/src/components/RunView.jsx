@@ -24,7 +24,7 @@ export default function RunView({
   }, [logs.length]);
 
   const enabledCount = config.pairs.filter((p) => p.enabled).length;
-  const finished = !jobState.running && jobState.job_type === "pipeline" && jobState.result?.output_dir === config.output_dir
+  const finished = !jobState.running && ["pipeline", "align"].includes(jobState.job_type) && jobState.result?.output_dir === config.output_dir
     ? jobState.result
     : null;
 
@@ -82,7 +82,7 @@ export default function RunView({
         )}
         {finished?.failed?.length > 0 && (
           <div style={{ marginTop: 10, padding: 12, borderRadius: 8, background: "var(--red-bg)", border: "1px solid rgba(248,113,113,0.45)", fontSize: 12.5 }}>
-            <strong>Skipped {finished.failed.length} video{finished.failed.length === 1 ? "" : "s"}:</strong>
+            <strong>{finished.failed.length} video{finished.failed.length === 1 ? "" : "s"} failed and {finished.failed.length === 1 ? "was" : "were"} skipped:</strong>
             {finished.failed.map((f) => (
               <div key={f.pair_id} style={{ marginTop: 3 }}>{f.name} ({f.step}): {f.error}</div>
             ))}
