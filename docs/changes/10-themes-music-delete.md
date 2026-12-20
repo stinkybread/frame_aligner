@@ -12,7 +12,8 @@ nothing tints how you judge colour. The browser remembers your choice.
 
 - It plays by default whenever anything runs: syncing, aligning, exporting or checking.
 - One icon at the top right switches it on or off. The volume is always next to it.
-- Four tunes, shuffled: bossa nova, Mexican waltz, Japanese koto and Indian sitar. All were written for FrameAligner and are played by the browser.
+- It is the same bossa nova as before, looping for the whole run. Version 1.1.0 also shuffled in a Mexican waltz, a Japanese koto and an Indian sitar tune.
+  They sounded off, so 1.1.1 took them out until there are better ones. Their code is in git, in version 1.1.0 of `web/src/music.js`.
 - If you reload the page during a run, the browser keeps it silent until you click something.
 
 ## Stop buttons
@@ -35,7 +36,6 @@ right types itself.
 
 ## How it was checked
 
-A full run in a real browser, with every page looked at in the themes. Text colours were measured for contrast. The tunes were checked for
-loudness, distortion and load (under a tenth of one processor core), but not by ear.
+A full run in a real browser, with every page looked at in the themes. Text colours were measured for contrast.
 
 **Main files:** `web/src/themes.css`, `web/src/themes.js`, `web/src/music.js`, `web/src/components/` (`ThemePicker`, `MusicControl`, `DeleteProject`), `framealigner/workspace.py`, `server/api.py`

@@ -2,8 +2,8 @@ import React from "react";
 import { Music } from "lucide-react";
 
 /** One icon that switches the elevator music on or off, and a volume that is always there. */
-export default function MusicControl({ on, playing, tune, volume, toggle, setVolume }) {
-  const now = playing && tune ? `Playing: ${tune}` : on ? "Elevator music is on. It plays while something runs" : "Elevator music is off";
+export default function MusicControl({ on, playing, volume, toggle, setVolume }) {
+  const now = playing ? "Elevator music is playing" : on ? "Elevator music is on. It plays while something runs" : "Elevator music is off";
   return (
     <div className={`music ${on ? "" : "off"} ${playing ? "playing" : ""}`} title={now}>
       <button className="btn icon" role="switch" aria-checked={on} aria-label="Elevator music" onClick={toggle}>

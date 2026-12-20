@@ -1,14 +1,14 @@
 import { useEffect, useRef, useState } from "react";
-import { playMusic } from "./music";
+import { playLounge } from "./music";
 
 const KEY = "framealigner.music.2"; // a new name, because the first version started switched off
 const SAMPLE_MS = 12000;
 
 const remembered = () => {
   try {
-    return { on: true, volume: 0.4, ...JSON.parse(localStorage.getItem(KEY)) };
+    return { on: true, volume: 0.5, ...JSON.parse(localStorage.getItem(KEY)) };
   } catch {
-    return { on: true, volume: 0.4 };
+    return { on: true, volume: 0.5 };
   }
 };
 
@@ -19,7 +19,6 @@ const remembered = () => {
 export function useMusic(job) {
   const [music, setMusic] = useState(remembered);
   const [sample, setSample] = useState(0); // goes up to start or extend a sample; 0 is none
-  const [tune, setTune] = useState("");
   const player = useRef(null);
   const latest = useRef(job);
   latest.current = job;
@@ -43,11 +42,10 @@ export function useMusic(job) {
 
   useEffect(() => {
     if (!playing) return;
-    const p = playMusic(music.volume, setTune);
+    const p = playLounge(music.volume);
     player.current = p;
     return () => {
       player.current = null;
-      setTune("");
       // Only a job that got to the end earns the ding: not a sample, a stop or the off switch
       const { running: still, message, error } = latest.current;
       p.stop(wasRunning.current && !still && !error && message !== "Cancelled");
@@ -60,7 +58,6 @@ export function useMusic(job) {
   return {
     ...music,
     playing,
-    tune,
     toggle: () => {
       setSample(!music.on && !running ? Date.now() : 0);
       setMusic((m) => ({ ...m, on: !m.on }));
