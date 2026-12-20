@@ -13,7 +13,8 @@ Eliminates SRDC9's Stage 2 (Scene Calibration) and massive 1_EXTRACTED disk dump
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Callable, Iterator, List, Optional, Tuple
+from collections import deque
+from typing import Callable, Deque, Iterator, List, Optional, Tuple
 
 import av
 import cv2
@@ -143,19 +144,28 @@ def match_lr_in_hr_window(
     expected_hr_t: float,
     hr_frames: List[BufferedFrame],
     cfg: SamplingConfig,
-) -> Optional[Tuple[BufferedFrame, float, float, float, float, bool]]:
+    other_hr_t: Optional[float] = None,
+) -> Optional[Tuple[BufferedFrame, float, float, float, float, bool, bool]]:
     """
     Find exact best HR frame in `hr_frames` for `lr_luma`:
       1. Coarse shift-tolerant NCC (128x72)
-      2. Fine 95th-percentile local-block residual within +-fine_radius_frames
-         (with gentle preference for expected_hr_t on tied static anime holds)
+      2. Fine 95th-percentile local-block residual within +-fine_radius_frames of every
+         near-equal peak. Animation cycles repeat the same drawing every few frames while the
+         background, speed lines and grain differ, so when repeats score about the same the one
+         closest to expected_hr_t (or other_hr_t, a second prediction) wins.
       3. Live 3-frame temporal blend test against H[best-1] and H[best+1]
 
-    Returns (best_frame, coarse_ncc, fine_p95_err, blend_gain, blend_alpha, is_blended)
+    Returns (best_frame, coarse_ncc, fine_p95_err, blend_gain, blend_alpha, is_blended, ambiguous);
+    `ambiguous` means a repeat elsewhere in time matched about as well.
     or None if no candidate passes match_min_ncc.
     """
     if not hr_frames:
         return None
+
+    def _late(i: int) -> float:
+        """Seconds between this frame and the nearest predicted time."""
+        d = abs(hr_frames[i].pts - expected_hr_t)
+        return d if other_hr_t is None else min(d, abs(hr_frames[i].pts - other_hr_t))
 
     lc = _prep_coarse(lr_luma)
     if float(lc.std()) < 6.0:
@@ -176,14 +186,19 @@ def match_lr_in_hr_window(
     if peak_ncc < cfg.match_min_ncc:
         return None
 
-    # Gather fine disambiguation neighborhood: +-fine_radius around peak, plus any near-peak ties
+    # Gather fine disambiguation neighborhood: +-fine_radius around the peak, plus any near-peak ties
     r = max(1, cfg.fine_radius_frames)
-    lo = max(0, best_coarse_i - r)
-    hi = min(len(hr_frames), best_coarse_i + r + 1)
-    cand_indices = list(range(lo, hi))
+    n = len(hr_frames)
+    near = set(range(max(0, best_coarse_i - r), min(n, best_coarse_i + r + 1)))
+    for i in range(n):
+        is_peak = scores[i] >= scores[max(0, i - 1)] and scores[i] >= scores[min(n - 1, i + 1)]
+        if scores[i] >= peak_ncc - 0.06 and (is_peak or _late(i) <= 0.09):
+            near.update(range(max(0, i - 1), min(n, i + 2)))
+    cand_indices = sorted(near)
 
     lf = _prep_fine(lr_luma)
     fine_cache = {}
+    ambiguous = False
     ranked = []
     for idx in cand_indices:
         if float(scores[idx]) < peak_ncc - 0.06:
@@ -195,7 +210,7 @@ def match_lr_in_hr_window(
         p95 = float(np.percentile(blk_err, 95))
         # Tiny tie-breaker (0.15 intensity units per second away from predicted clock)
         # so identical static anime cel holds pick the frame closest to the local offset.
-        clock_tie = 0.15 * min(2.0, abs(hr_frames[idx].pts - expected_hr_t))
+        clock_tie = 0.15 * min(2.0, _late(idx))
         ranked.append((p95 + clock_tie, p95, idx))
 
     if not ranked:
@@ -205,6 +220,17 @@ def match_lr_in_hr_window(
     else:
         ranked.sort(key=lambda x: x[0])
         _, best_p95, best_j = ranked[0]
+        # Best frame of each separate moment, then the timeliest of those that fit about as well
+        limit = best_p95 * 1.25 + 0.5
+        moments: List[Tuple[float, int]] = []
+        for _, p95, idx in ranked:
+            if p95 <= limit and all(abs(idx - j) > r for _, j in moments):
+                moments.append((p95, idx))
+        if len(moments) > 1:
+            best_p95, best_j = min(moments, key=lambda m: _late(m[1]))
+            # A held drawing is one long moment, not a repeat
+            a, b = min(j for _, j in moments), max(j for _, j in moments)
+            ambiguous = float(scores[a:b + 1].min()) < peak_ncc - 0.06
         h_best = fine_cache[best_j]
 
     # Live 3-frame temporal blend gate (in RAM!)
@@ -242,7 +268,43 @@ def match_lr_in_hr_window(
         blend_gain,
         blend_alpha,
         is_blended,
+        ambiguous,
     )
+
+
+# Furthest apart two time predictions can be and still share one search window in memory
+MAX_SPAN_SEC = 8.0
+
+
+class _ClockTracker:
+    """
+    Predicts HR time from the last few unmistakable matches.
+
+    The TimeMap is fitted from sparse anchors, so it can place an edit tens of seconds early or
+    late. Recent matches know better. One odd match is ignored; two that agree are taken as a
+    real edit in the source.
+    """
+
+    def __init__(self):
+        self._recent: Deque[Tuple[float, float]] = deque(maxlen=5)  # (t_lr, t_hr)
+        self._odd: Optional[Tuple[float, float]] = None
+
+    def predict(self, t_lr: float, rate: float) -> Optional[float]:
+        if not self._recent:
+            return None
+        return float(np.median([hr + rate * (t_lr - lr) for lr, hr in self._recent]))
+
+    def learn(self, t_lr: float, t_hr: float, rate: float) -> None:
+        guess = self.predict(t_lr, rate)
+        if guess is None or abs(t_hr - guess) <= 0.2:
+            self._recent.append((t_lr, t_hr))
+            self._odd = None
+        elif self._odd is not None and abs(self._odd[1] + rate * (t_lr - self._odd[0]) - t_hr) <= 0.1:
+            self._recent.clear()
+            self._recent.extend((self._odd, (t_lr, t_hr)))
+            self._odd = None
+        else:
+            self._odd = (t_lr, t_hr)
 
 
 # ============================================================================
@@ -277,8 +339,8 @@ def stream_matched_pairs(
     seen_hashes: List[np.uint64] = []
     seen_hashes_arr = np.empty(0, dtype=np.uint64)
 
-    # Small rolling offset refinement for micro-drift inside a segment
-    local_delta = 0.0
+    # Follows real matches, so a misplaced edit in the TimeMap cannot pull pairs apart
+    clock = _ClockTracker()
     consecutive_misses = 0
     pair_idx = 0
 
@@ -358,8 +420,13 @@ def stream_matched_pairs(
                     # Rebuild contiguous uint64 array periodically (tiny cost)
                     seen_hashes_arr = np.array(seen_hashes, dtype=np.uint64)
 
-                # 3. Predict HR timestamp via piecewise TimeMap + subtle local tracking
-                pred_hr = time_map.lr_to_hr(ft) + local_delta
+                # 3. Predict HR timestamp from recent matches, with the piecewise TimeMap as second opinion
+                map_hr = time_map.lr_to_hr(ft)
+                seg = time_map.segment_at(ft)
+                rate = seg.a if seg is not None else 1.0
+                tracked = clock.predict(ft, rate)
+                pred_hr = map_hr if tracked is None else tracked
+                gap = abs(map_hr - pred_hr)
                 if pred_hr < hs - 2.0 or pred_hr > he + 2.0:
                     stats.unmatched += 1
                     continue
@@ -371,27 +438,30 @@ def stream_matched_pairs(
                 if consecutive_misses >= 8:
                     win = max(win, 12.0)
 
-                hr_frames = hr_reader.get_window(pred_hr, win)
-                match = match_lr_in_hr_window(lr_y, pred_hr, hr_frames, cfg)
-
-                if match is None:
-                    # Retry with wider window around raw time_map (resetting local_delta)
-                    if abs(local_delta) > 0.4:
-                        hr_frames = hr_reader.get_window(time_map.lr_to_hr(ft), max(win, 4.0))
-                        match = match_lr_in_hr_window(lr_y, time_map.lr_to_hr(ft), hr_frames, cfg)
+                if 0.4 < gap <= MAX_SPAN_SEC:
+                    # The two disagree (usually around an edit): search one window covering both
+                    hr_frames = hr_reader.get_window((pred_hr + map_hr) / 2.0, min(6.5, win + gap / 2.0))
+                    match = match_lr_in_hr_window(lr_y, pred_hr, hr_frames, cfg, other_hr_t=map_hr)
+                else:
+                    hr_frames = hr_reader.get_window(pred_hr, win)
+                    match = match_lr_in_hr_window(lr_y, pred_hr, hr_frames, cfg)
+                    if gap > MAX_SPAN_SEC and (match is None or match[1] < 0.9):
+                        # Too far apart for one window: try the TimeMap's spot and keep the better fit
+                        hr_frames = hr_reader.get_window(map_hr, max(win, 4.0))
+                        other = match_lr_in_hr_window(lr_y, map_hr, hr_frames, cfg)
+                        if other is not None and (match is None or other[1] > match[1]):
+                            match = other
 
                 if match is None:
                     stats.unmatched += 1
                     consecutive_misses += 1
                     continue
 
-                best_bf, coarse_ncc, fine_p95, blend_gain, blend_alpha, is_blended = match
+                best_bf, coarse_ncc, fine_p95, blend_gain, blend_alpha, is_blended, ambiguous = match
                 consecutive_misses = 0
 
-                # Smoothly track small local drift (clamped to +-3s from piecewise map)
-                raw_err = best_bf.pts - time_map.lr_to_hr(ft)
-                if abs(raw_err) <= 3.0 and coarse_ncc >= 0.82:
-                    local_delta = 0.7 * local_delta + 0.3 * raw_err
+                if coarse_ncc >= 0.82 and not ambiguous:
+                    clock.learn(ft, best_bf.pts, rate)
 
                 if is_blended:
                     stats.live_blend_rejected += 1

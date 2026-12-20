@@ -100,7 +100,7 @@ class AlignConfig(BaseModel):
     """Ground-up sub-pixel alignment engine (replaces ImgAlign)."""
     scale: int = 2                        # Integer HR/LR scale factor (1, 2, 3, 4)
     mode: Literal["warp_hr", "warp_lr"] = "warp_hr"  # warp_hr = Mode 0 (LR untouched!)
-    geometric_model: Literal["scale_shift", "affine", "homography"] = "scale_shift"
+    geometric_model: Literal["scale_shift", "affine", "homography"] = "scale_shift"  # scale_shift corrects tilt when the pair needs it
     enable_ecc_refine: bool = True
     ecc_iterations: int = 60
 

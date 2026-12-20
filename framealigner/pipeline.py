@@ -575,7 +575,7 @@ def get_sync_preview_bundle(
             win = reader.get_window(t_hr_pred, max(1.8, cfg.sampling.hr_window_sec))
             m = match_lr_in_hr_window(lr_y, t_hr_pred, win, cfg.sampling)
             if m is not None:
-                best_bf, coarse_ncc, fine_p95, blend_gain, _, is_blended = m
+                best_bf, coarse_ncc, fine_p95, blend_gain, _, is_blended, _ = m
                 hf = best_bf.get_bgr()
                 t_hr_used = best_bf.pts
                 match_meta.update({

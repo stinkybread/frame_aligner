@@ -43,7 +43,7 @@ const GROUPS = [
   ]],
   ["Alignment and ghost checks", [
     sel("align", "mode", "Which frame moves", [["warp_hr", "HR moves, LR untouched"], ["warp_lr", "LR moves, HR untouched"]]),
-    sel("align", "geometric_model", "Geometry", [["scale_shift", "Scale and shift"], ["affine", "Affine, adds rotation"], ["homography", "Perspective"]]),
+    sel("align", "geometric_model", "Geometry", [["scale_shift", "Automatic, corrects tilt when needed"], ["affine", "Always allow rotation"], ["homography", "Perspective"]]),
     num("align", "min_post_align_ncc", "Lowest aligned score", 0.4, 0.98, 0.02),
     num("align", "flow_smooth_sigma", "Warp smoothing", 0, 40, 1),
     num("align", "min_lr_width", "Smallest LR width (px)", 16, 8192, 8),

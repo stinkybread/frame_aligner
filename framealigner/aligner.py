@@ -30,6 +30,12 @@ import numpy as np
 from .config import AlignConfig
 from .utils import Rect, largest_inscribed_rectangle
 
+# How much edge evidence an area needs before the local warp is allowed to move it
+FLOW_PRIOR = 0.05
+# The global fit has already placed the frame, so anything the local warp wants beyond this many
+# LR pixels is a mismatch between the pictures, not capture distortion
+MAX_LOCAL_SHIFT_PX = 3.0
+
 
 @dataclass
 class AlignResult:
@@ -81,6 +87,18 @@ def _gradient_mag(luma_f32: np.ndarray) -> np.ndarray:
     if p95 > 1e-3:
         mag = np.clip(mag / p95, 0.0, 2.0)
     return mag.astype(np.float32)
+
+
+def _gradient_ncc(a: np.ndarray, b: np.ndarray) -> float:
+    """Edge agreement of two same-size images, ignoring the outer 4% (grade invariant)."""
+    h, w = b.shape[:2]
+    my, mx = max(4, h // 25), max(4, w // 25)
+    ga = _gradient_mag(_to_luma_f32(a))[my:h - my, mx:w - mx]
+    gb = _gradient_mag(_to_luma_f32(b))[my:h - my, mx:w - mx]
+    sa, sb = float(ga.std()), float(gb.std())
+    if sa < 1e-6 or sb < 1e-6:
+        return 0.0
+    return float(np.mean((ga - ga.mean()) * (gb - gb.mean())) / (sa * sb))
 
 
 def _norm_luma_ncc(lr_img: np.ndarray, hr_img: np.ndarray) -> float:
@@ -157,8 +175,12 @@ def _estimate_global_transform(
         return None, 0
 
     # Map back to native src and dst coordinates
-    p_src = np.asarray(src_pts, dtype=np.float64) / s_sc
-    p_dst = np.asarray(dst_pts, dtype=np.float64) / d_sc
+    def _native(pts, native_wh, work_wh):
+        r = np.array([native_wh[0] / work_wh[0], native_wh[1] / work_wh[1]], dtype=np.float64)
+        return (np.asarray(pts, dtype=np.float64) + 0.5) * r - 0.5  # pixel-centre convention
+
+    p_src = _native(src_pts, (src_w, src_h), src_g.shape[1::-1])
+    p_dst = _native(dst_pts, (dst_w, dst_h), dst_g.shape[1::-1])
 
     if model == "homography":
         H, mask = cv2.findHomography(p_src, p_dst, cv2.RANSAC, ransacReprojThreshold=2.5, maxIters=5000, confidence=0.999)
@@ -172,16 +194,43 @@ def _estimate_global_transform(
 
     n_in = int(mask.sum())
     if model == "scale_shift":
-        # Remove tiny spurious rotation/shear; keep clean independent X/Y scale + translation
-        sx = float(np.hypot(M[0, 0], M[1, 0]))
-        sy = float(np.hypot(M[0, 1], M[1, 1]))
-        # Re-fit translation on inliers with fixed diagonal scale
+        # Prefer clean independent X/Y scale + translation, but only when it really explains
+        # the matches. Transfers are often tilted or skewed by a fraction of a degree, which is
+        # several pixels at the frame edge; dropping that would leave the local warp to bend
+        # artwork into place.
         in_idx = mask.ravel() > 0
-        tx = float(np.median(p_dst[in_idx, 0] - sx * p_src[in_idx, 0]))
-        ty = float(np.median(p_dst[in_idx, 1] - sy * p_src[in_idx, 1]))
-        M = np.array([[sx, 0.0, tx], [0.0, sy, ty]], dtype=np.float64)
+        s_in, d_in = p_src[in_idx], p_dst[in_idx]
+        simple = np.zeros((2, 3), dtype=np.float64)
+        for k in (0, 1):
+            simple[k, k], simple[k, 2] = np.polyfit(s_in[:, k], d_in[:, k], 1)
+        if _needs_rotation(M, simple, s_in, d_in, (src_w, src_h)):
+            return M.astype(np.float64), n_in
+        M = simple
 
     return M, n_in
+
+
+def _needs_rotation(
+    affine: np.ndarray, simple: np.ndarray, s_in: np.ndarray, d_in: np.ndarray, src_wh: Tuple[int, int]
+) -> bool:
+    """True when matched points support a tilt/skew that scale + shift cannot represent."""
+    if len(s_in) < 20:
+        return False  # too few points to tell a real tilt from noise
+    w, h = src_wh
+    corners = np.array([[0, 0], [w, 0], [0, h], [w, h]], dtype=np.float64)
+    gap = corners @ (affine[:, :2] - simple[:, :2]).T + (affine[:, 2] - simple[:, 2])
+    if float(np.hypot(gap[:, 0], gap[:, 1]).max()) < 0.35:
+        return False  # under a third of a pixel anywhere in the frame
+
+    def _err(m):
+        r = s_in @ m[:, :2].T + m[:, 2] - d_in
+        return float(np.median(np.hypot(r[:, 0], r[:, 1])))
+
+    return _err(affine) < 0.85 * _err(simple)
+
+
+def _has_rotation(M: np.ndarray) -> bool:
+    return bool(abs(M[0, 1]) > 1e-9 or abs(M[1, 0]) > 1e-9)
 
 
 # ============================================================================
@@ -208,14 +257,13 @@ def _ecc_refine_affine(
     mask = np.zeros((h, w), dtype=np.uint8)
     mask[my:h - my, mx:w - mx] = 255
 
-    warp_mode = cv2.MOTION_AFFINE if allow_rotation else cv2.MOTION_AFFINE
     warp = np.eye(2, 3, dtype=np.float32)
     criteria = (cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, iterations, 1e-5)
 
     try:
         # findTransformECC finds warp such that dst(W(x)) ~ src(x) -> invert for src -> dst
         _, warp = cv2.findTransformECC(
-            g_dst, g_src, warp, warp_mode, criteria, inputMask=mask, gaussFiltSize=3
+            g_dst, g_src, warp, cv2.MOTION_AFFINE, criteria, inputMask=mask, gaussFiltSize=3
         )
         # Sanity check: ECC refinement must be a small correction
         if not np.all(np.isfinite(warp)):
@@ -227,6 +275,11 @@ def _ecc_refine_affine(
         if abs(float(warp[0, 2])) > w * 0.04 or abs(float(warp[1, 2])) > h * 0.04:
             return None
         if not allow_rotation:
+            # ECC's translation belongs to the rotation it was solved with. Drop the rotation
+            # about the frame centre, not the top-left corner, or the whole image shifts.
+            cx, cy = (w - 1) / 2.0, (h - 1) / 2.0
+            warp[0, 2] += warp[0, 1] * cy
+            warp[1, 2] += warp[1, 0] * cx
             warp[0, 1] = 0.0
             warp[1, 0] = 0.0
         # Invert affine so warp maps src -> dst
@@ -271,31 +324,62 @@ def _normalize_luma_pair_u8(src_bgr: np.ndarray, dst_bgr: np.ndarray) -> Tuple[n
     return np.clip(s, 0, 255).astype(np.uint8), np.clip(d, 0, 255).astype(np.uint8)
 
 
+def _dis_raw(prev_u8: np.ndarray, next_u8: np.ndarray) -> np.ndarray:
+    dis = cv2.DISOpticalFlow_create(cv2.DISOPTICAL_FLOW_PRESET_MEDIUM)
+    dis.setFinestScale(1)
+    dis.setGradientDescentIterations(24)
+    return dis.calc(prev_u8, next_u8, None).astype(np.float32)
+
+
+def _trusted_flow(
+    fwd: np.ndarray, bwd: np.ndarray, dst_u8: np.ndarray, smooth_sigma: float, max_disp: float
+) -> np.ndarray:
+    """
+    Turn raw dst -> src flow into a gentle correction backed by evidence.
+
+    LR and HR never match perfectly (noise reduction smears, speed lines, scratches, flat cels),
+    and raw flow invents motion there. Each vector is weighted by whether the reverse flow agrees
+    and whether there is an edge to lock on to; vectors past `max_disp` are treated as mistakes and
+    ignored, not clamped. Smoothing is a weighted average that fades to zero without evidence.
+    """
+    h, w = dst_u8.shape
+    gy, gx = np.mgrid[0:h, 0:w].astype(np.float32)
+    back = cv2.remap(bwd, gx + fwd[:, :, 0], gy + fwd[:, :, 1], cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+    disagree = np.hypot(fwd[:, :, 0] + back[:, :, 0], fwd[:, :, 1] + back[:, :, 1])
+    weight = np.exp(-(disagree / 0.75) ** 2)
+
+    edges = cv2.GaussianBlur(_gradient_mag(dst_u8.astype(np.float32)), (0, 0), 1.5)
+    weight *= np.clip(edges / 0.5, 0.0, 1.0)
+
+    max_disp = min(max_disp, MAX_LOCAL_SHIFT_PX) if max_disp > 0 else MAX_LOCAL_SHIFT_PX
+    weight[np.hypot(fwd[:, :, 0], fwd[:, :, 1]) > max_disp] = 0.0
+    # Capture edges carry head-switching noise and blanking, never usable geometry
+    b = max(4, min(h, w) // 50)
+    weight[:b] = weight[-b:] = 0.0
+    weight[:, :b] = weight[:, -b:] = 0.0
+
+    # Never finer than ~1/28 of the frame: a tighter warp can put a visible kink in a straight line
+    sigma = max(float(smooth_sigma), min(h, w) / 28.0)
+    weight = weight.astype(np.float32)
+    total = cv2.GaussianBlur(weight, (0, 0), sigma)
+    out = np.empty_like(fwd)
+    for k in (0, 1):
+        out[:, :, k] = cv2.GaussianBlur(fwd[:, :, k] * weight, (0, 0), sigma) / (total + FLOW_PRIOR)
+    return out
+
+
 def _compute_dis_flow(
     src_at_dst: np.ndarray, dst_img: np.ndarray, smooth_sigma: float, max_disp: float
 ) -> np.ndarray:
     """
     Pure analytical DIS optical flow computing displacement (dx, dy) from dst -> src:
     pixel (x, y) in dst corresponds to (x + dx, y + dy) in src.
-    Heavily smoothed so it corrects analog weave/lens warp without warping cel lines.
+    Only well-supported, smooth motion survives (see _trusted_flow), so it corrects analog
+    weave/lens warp without bending cel lines.
     """
     s_u8, d_u8 = _normalize_luma_pair_u8(src_at_dst, dst_img)
-    dis = cv2.DISOpticalFlow_create(cv2.DISOPTICAL_FLOW_PRESET_MEDIUM)
-    dis.setFinestScale(1)
-    dis.setGradientDescentIterations(24)
     # calc(prev=dst, next=src) -> flow(x,y) points from dst pixel to matching src pixel
-    flow = dis.calc(d_u8, s_u8, None).astype(np.float32)
-
-    if smooth_sigma > 0:
-        flow[:, :, 0] = cv2.GaussianBlur(flow[:, :, 0], (0, 0), smooth_sigma)
-        flow[:, :, 1] = cv2.GaussianBlur(flow[:, :, 1], (0, 0), smooth_sigma)
-
-    mag = np.hypot(flow[:, :, 0], flow[:, :, 1])
-    if max_disp > 0:
-        scale_down = np.where(mag > max_disp, max_disp / (mag + 1e-6), 1.0).astype(np.float32)
-        flow[:, :, 0] *= scale_down
-        flow[:, :, 1] *= scale_down
-    return flow
+    return _trusted_flow(_dis_raw(d_u8, s_u8), _dis_raw(s_u8, d_u8), d_u8, smooth_sigma, max_disp)
 
 
 def _compute_raft_flow(
@@ -323,25 +407,17 @@ def _compute_raft_flow(
     t_src = torch.from_numpy(s_r).permute(2, 0, 1).unsqueeze(0)
     t_dst, t_src = transforms(t_dst, t_src)
 
-    with torch.no_grad():
-        preds = model(t_dst.to(device), t_src.to(device), num_flow_updates=16)
-        flow_small = preds[-1][0].permute(1, 2, 0).detach().cpu().numpy().astype(np.float32)
+    def _run(a, b):
+        with torch.no_grad():
+            small = model(a.to(device), b.to(device), num_flow_updates=16)[-1][0]
+        small = small.permute(1, 2, 0).detach().cpu().numpy().astype(np.float32)
+        # Upscale flow back to dst resolution and rescale displacements
+        full = cv2.resize(small, (w, h), interpolation=cv2.INTER_CUBIC)
+        full[:, :, 0] *= (w / float(rw))
+        full[:, :, 1] *= (h / float(rh))
+        return full
 
-    # Upscale flow back to dst resolution and rescale displacements
-    flow = cv2.resize(flow_small, (w, h), interpolation=cv2.INTER_CUBIC)
-    flow[:, :, 0] *= (w / float(rw))
-    flow[:, :, 1] *= (h / float(rh))
-
-    if smooth_sigma > 0:
-        flow[:, :, 0] = cv2.GaussianBlur(flow[:, :, 0], (0, 0), smooth_sigma * 0.5)
-        flow[:, :, 1] = cv2.GaussianBlur(flow[:, :, 1], (0, 0), smooth_sigma * 0.5)
-
-    if max_disp > 0:
-        mag = np.hypot(flow[:, :, 0], flow[:, :, 1])
-        scale_down = np.where(mag > max_disp, max_disp / (mag + 1e-6), 1.0).astype(np.float32)
-        flow[:, :, 0] *= scale_down
-        flow[:, :, 1] *= scale_down
-    return flow
+    return _trusted_flow(_run(t_dst, t_src), _run(t_src, t_dst), d_u8, smooth_sigma, max_disp)
 
 
 def _flow_quality_metrics(flow: np.ndarray) -> Tuple[float, float]:
@@ -387,22 +463,27 @@ def align_pair(
     if M is None:
         return AlignResult(ok=False, reason="global_feature_match_failed", ncc_before=ncc_before)
 
-    method_parts = [cfg.geometric_model]
     is_homography = (cfg.geometric_model == "homography")
+    rotates = not is_homography and _has_rotation(M)
+    # Report what was actually used: scale_shift becomes affine when the pair is tilted
+    method_parts = ["affine" if rotates else cfg.geometric_model]
 
     # 2. Sub-pixel gradient-domain ECC refinement (for affine / scale_shift)
     if cfg.enable_ecc_refine and not is_homography:
         src_preview = cv2.warpAffine(src_img, M, (dst_w, dst_h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
         delta_M = _ecc_refine_affine(
             src_preview, dst_img, iterations=cfg.ecc_iterations,
-            allow_rotation=(cfg.geometric_model == "affine"),
+            allow_rotation=rotates,
         )
         if delta_M is not None:
-            # Compose: M_refined = delta_M @ M
+            # Compose: M_refined = delta_M @ M, and keep it only if the match got better
             M3 = np.vstack([M, [0.0, 0.0, 1.0]])
             D3 = np.vstack([delta_M, [0.0, 0.0, 1.0]])
-            M = (D3 @ M3)[:2, :]
-            method_parts.append("ecc")
+            refined = (D3 @ M3)[:2, :]
+            src_refined = cv2.warpAffine(src_img, refined, (dst_w, dst_h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+            if _gradient_ncc(src_refined, dst_img) >= _gradient_ncc(src_preview, dst_img):
+                M = refined
+                method_parts.append("ecc")
 
     # 3. Compute valid region mask in dst coords after global warp
     ones = np.full((src_h, src_w), 255, dtype=np.uint8)
@@ -440,10 +521,12 @@ def align_pair(
     out_w = int(round(rect.width * out_scale))
     out_h = int(round(rect.height * out_scale))
 
-    # Build combined transform: shift by (-l, -t) then scale by out_scale
+    # Build combined transform: shift by (-l, -t) then scale by out_scale. Pixel centres sit half a
+    # pixel in, so one LR pixel covers HR pixels 2p and 2p+1; without this HR lands half a pixel off.
+    half = (out_scale - 1.0) / 2.0
     shift_scale = np.array([
-        [out_scale, 0.0, -l * out_scale],
-        [0.0, out_scale, -t * out_scale],
+        [out_scale, 0.0, -l * out_scale + half],
+        [0.0, out_scale, -t * out_scale + half],
         [0.0, 0.0, 1.0],
     ], dtype=np.float64)
 
@@ -513,7 +596,7 @@ def align_pair(
 
             src_flow_warped = cv2.remap(src_warped, map_x, map_y, interpolation=cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE)
 
-            # Check if flow actually improved (or preserved) NCC before accepting!
+            # Keep the local warp only if it makes the pair match better, in tone and in edges
             cand_lr = dst_cropped if cfg.mode == "warp_hr" else src_flow_warped
             cand_hr = src_flow_warped if cfg.mode == "warp_hr" else dst_cropped
             ncc_global = _norm_luma_ncc(
@@ -522,7 +605,10 @@ def align_pair(
             )
             ncc_flow = _norm_luma_ncc(cand_lr, cand_hr)
 
-            if ncc_flow >= ncc_global - 0.005:
+            low = (dst_low.shape[1], dst_low.shape[0])
+            edges_global = _gradient_ncc(src_low, dst_low)
+            edges_flow = _gradient_ncc(cv2.resize(src_flow_warped, low, interpolation=cv2.INTER_AREA), dst_low)
+            if ncc_flow >= ncc_global and edges_flow > edges_global:
                 # Crop to exact valid interior after flow
                 frect = largest_inscribed_rectangle(in_bounds_dst)
                 fl = frect.left + (snap - frect.left % snap) % snap

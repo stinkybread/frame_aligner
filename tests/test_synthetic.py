@@ -21,9 +21,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from framealigner.aligner import align_pair
 from framealigner.color import apply_color_variant
-from framealigner.config import AlignConfig, ColorConfig, CurationConfig, QCConfig
+from framealigner.config import AlignConfig, ColorConfig, CurationConfig, QCConfig, SamplingConfig
 from framealigner.curation import compute_quality_metrics, export_dataset, greedy_nms_tiles, rank_pool_pareto
 from framealigner.qc import evaluate_pair_qc
+from framealigner.sampler import _ClockTracker, match_lr_in_hr_window
 from framealigner.sync import SyncAnchor, fit_piecewise_timemap
 from framealigner.utils import compute_phash, hamming_distance, hamming_distance_vec, imwrite_image, largest_inscribed_rectangle
 
@@ -121,6 +122,72 @@ def test_aligner_subpixel_and_degradation_preservation():
     print(f"[PASS] Sub-pixel Aligner ({res.method_used}): NCC {res.ncc_before:.3f} -> {res.ncc_after:.4f}, Mode 0 LR pixel-exact")
 
 
+def test_aligner_tilt_keeps_hr_in_place():
+    """A slightly tilted transfer must be fitted as a tilt, not bent into place by the local warp."""
+    hr = _make_rich_cel_frame(1400, 1060, seed=5)
+    hh, hw = hr.shape[:2]
+    w, h = 700, 530
+    a = np.deg2rad(0.6)
+
+    def hr_coords(px, py):
+        u, v = (px - w / 2) * 1.94, (py - h / 2) * 1.94
+        x = hw / 2 + u * np.cos(a) - v * np.sin(a)
+        y = hh / 2 + u * np.sin(a) + v * np.cos(a)
+        return x.astype(np.float32), y.astype(np.float32)
+
+    gy, gx = np.mgrid[0:h, 0:w].astype(np.float32)
+    lr = cv2.remap(cv2.GaussianBlur(hr, (0, 0), 0.9), *hr_coords(gx, gy), cv2.INTER_LINEAR)
+    # Detail that exists only in LR (noise-reduction smears) must not drag HR lines with it
+    for k in range(7):
+        cv2.line(lr, (40 + 90 * k, 60), (150 + 70 * k, 480), (200, 190, 170), 1, cv2.LINE_AA)
+
+    res = align_pair(lr, hr, AlignConfig(scale=2, flow_method="dis"))
+    assert res.ok and "affine" in res.method_used, res.method_used
+
+    # Where HR should have landed, pixel centre to pixel centre
+    oh, ow = res.hr_aligned.shape[:2]
+    oy, ox = np.mgrid[0:oh, 0:ow].astype(np.float32)
+    r = res.valid_rect_lr
+    want = cv2.remap(hr, *hr_coords((ox + 0.5) / 2 - 0.5 + r.left, (oy + 0.5) / 2 - 0.5 + r.top), cv2.INTER_CUBIC)
+    edges = cv2.dilate(cv2.Canny(cv2.cvtColor(want, cv2.COLOR_BGR2GRAY), 80, 160), np.ones((3, 3), np.uint8)) > 0
+    off = float(cv2.absdiff(want, res.hr_aligned)[edges].mean())
+    # Yardstick: the same picture moved by half an HR pixel
+    half = cv2.warpAffine(want, np.float32([[1, 0, 0.5], [0, 1, 0]]), (ow, oh), borderMode=cv2.BORDER_REPLICATE)
+    half_px = float(cv2.absdiff(want, half)[edges].mean())
+    assert off < 0.4 * half_px, f"HR misplaced: edge difference {off:.2f}, half a pixel is {half_px:.2f}"
+    print(f"[PASS] Tilted transfer: HR edge difference {off:.2f} (half a pixel would be {half_px:.2f}), LR-only detail ignored")
+
+
+def test_matcher_prefers_timely_repeat():
+    """In a looping animation cycle the matcher must pick the repeat at the right time."""
+    class Frame:
+        def __init__(self, pts, luma):
+            self.pts, self.luma = pts, luma
+
+    poses = [cv2.cvtColor(_make_rich_cel_frame(640, 480, seed=20 + k), cv2.COLOR_BGR2GRAY) for k in range(8)]
+    rng = np.random.default_rng(3)
+    frames = []
+    for i in range(72):
+        y = poses[i % 8].astype(np.float32) + rng.normal(0, 3, poses[0].shape)
+        frames.append(Frame(i / 24.0, np.clip(y, 0, 255).astype(np.uint8)))
+    true_i = 35
+    # Grain happens to agree slightly better with a later repeat
+    lr = cv2.resize(frames[true_i + 16].luma, (320, 240), interpolation=cv2.INTER_AREA)
+    best, *_, ambiguous = match_lr_in_hr_window(lr, frames[true_i].pts + 0.03, frames, SamplingConfig())
+    assert best is frames[true_i], f"picked {best.pts:.2f}s instead of {frames[true_i].pts:.2f}s"
+    assert ambiguous
+
+    clock = _ClockTracker()
+    for t in (1.0, 2.0, 3.0):
+        clock.learn(t, t + 0.04, 1.0)
+    clock.learn(4.0, 4.7, 1.0)  # one stray match changes nothing
+    assert abs(clock.predict(5.0, 1.0) - 5.04) < 0.01
+    clock.learn(6.0, 9.3, 1.0)
+    clock.learn(7.0, 10.3, 1.0)  # two that agree are a real edit
+    assert abs(clock.predict(8.0, 1.0) - 11.3) < 0.01
+    print("[PASS] Matcher picks the timely repeat of a cycle and follows real edits")
+
+
 def test_qc_ghost_and_artifacts():
     hr = _make_rich_cel_frame(1024, 576, seed=11)
     lr_clean = cv2.resize(hr, (512, 288), interpolation=cv2.INTER_AREA)
@@ -204,6 +271,8 @@ if __name__ == "__main__":
     test_phash_and_max_rect()
     test_piecewise_timemap()
     test_aligner_subpixel_and_degradation_preservation()
+    test_aligner_tilt_keeps_hr_in_place()
+    test_matcher_prefers_timely_repeat()
     test_qc_ghost_and_artifacts()
     test_coupled_color_regrade()
     test_curation_rank_tile_export()
