@@ -1,183 +1,166 @@
-import React, { useEffect, useRef } from "react";
-import { Play, Square, Terminal, Zap } from "lucide-react";
-import { alignedPreviewUrl } from "../api";
+import React, { useEffect, useRef, useState } from "react";
+import { ChevronDown, FolderOpen, Play, Square } from "lucide-react";
+import { alignedPreviewUrl, openFolder, plural } from "../api";
+import { runMessage, runStatus, totals } from "../status";
+import AlignVisual from "./AlignVisual";
 
-export default function RunView({
-  config,
-  jobState,
-  liveCounts,
-  liveSampling,
-  recentPairs,
-  logs,
-  onStartRun,
-  onRunPipeline,
-  onGoReview,
-  onCancel,
-  onOpenReview,
-}) {
-  const logRef = useRef(null);
-
+function Elapsed({ job }) {
+  const [now, setNow] = useState(Date.now());
   useEffect(() => {
-    if (logRef.current) {
-      logRef.current.scrollTop = logRef.current.scrollHeight;
-    }
+    if (!job.running) return;
+    const id = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(id);
+  }, [job.running]);
+  if (!job.started_at) return null;
+  const s = Math.max(0, Math.round((job.finished_at || now / 1000) - job.started_at));
+  const text = s < 60 ? `${s}s` : s < 3600 ? `${Math.floor(s / 60)}m ${s % 60}s` : `${Math.floor(s / 3600)}h ${Math.floor((s % 3600) / 60)}m`;
+  return <span className="num">{job.running ? `${text} so far` : `Took ${text}`}</span>;
+}
+
+export default function RunView({ config, job, summary, frames, logs, version, onRunPipeline, onAlignOnly, onCancel, onGo, onOpenFrame, notify }) {
+  const log = useRef(null);
+  useEffect(() => {
+    if (log.current) log.current.scrollTop = log.current.scrollHeight;
   }, [logs.length]);
 
-  const enabledCount = config.pairs.filter((p) => p.enabled).length;
-  const finished = !jobState.running && ["pipeline", "align"].includes(jobState.job_type) && jobState.result?.output_dir === config.output_dir
-    ? jobState.result
-    : null;
+  const queue = config.pairs.filter((p) => p.enabled);
+  // Sync and export jobs have their own pages; this one is about aligning
+  const inRun = ["pipeline", "align"].includes(job.job_type);
+  const running = job.running && inRun;
+  const result = !job.running && inRun ? job.result : null;
+  const cancelled = !job.running && inRun && job.message === "Cancelled";
+  const finished = Boolean(result) && !cancelled;
+  const sum = totals(inRun ? job : {});
+  const now = queue.find((p) => runStatus(p, job, inRun).now);
+  const hasOld = Object.values(summary).some((s) => s.kept + s.quarantined > 0);
 
-  const pct = Math.round((jobState.progress || 0) * 100);
+  const title = running
+    ? job.stage === "export" ? "Exporting the dataset" : now ? `${runStatus(now, job, inRun).text} ${now.name}` : "Starting"
+    : job.error && inRun ? "The run stopped"
+      : cancelled ? "Run cancelled"
+        : finished ? (result.export ? "Dataset ready" : "Alignment finished")
+          : queue.length ? "Ready to run" : "No videos ticked";
+  const sub = running ? runMessage(job)
+    : job.error && inRun ? job.error
+      : finished && result.export ? `${plural(result.export.kept_after_ranking, "pair")} exported${result.export.tiles_created ? `, cut into ${plural(result.export.tiles_created, "tile")}` : ""}`
+        : finished ? "Review the frames, then export them"
+          : cancelled ? "Frames aligned before you stopped are kept"
+            : queue.length ? `${plural(queue.length, "video")}. Full pipeline syncs, aligns and exports. Align only stops before export.` : "Tick some on the Videos page";
+
+  const percent = Math.round((job.progress || 0) * 100);
 
   return (
-    <div>
-      {/* Control Banner */}
-      <div className="card">
-        <div className="card-header">
-          <div>
-            <div className="card-title">Streaming Alignment & Quality Control Pipeline</div>
-            <div className="card-sub">
-              Single-pass LR sampling → Sliding-window exact HR match → Live 3-frame blend gate → Ground-up sub-pixel alignment → Ghost QC & color variants.
+    <div className="page-in">
+      <div className="split g-run">
+        <section className={`glow run-stage ${running ? "orange" : finished ? "done" : "idle"}`}>
+          <div className="row between wrap" style={{ alignItems: "flex-start" }}>
+            <div className="grow" style={{ minWidth: 240 }}>
+              <h1 className="title">{title}</h1>
+              <p className="num" style={{ marginTop: 4, overflowWrap: "anywhere" }}>{sub}</p>
             </div>
-          </div>
-          <div style={{ display: "flex", gap: 8 }}>
-            {!jobState.running ? (
-              <>
-                <button className="btn" disabled={!enabledCount} onClick={() => onStartRun(null)} title="Sync if needed, then align. Stops before export.">
-                  <Play size={14} /> Align Only ({enabledCount})
-                </button>
-                <button className="btn btn-primary" disabled={!enabledCount} onClick={onRunPipeline} title="Sync, align and export every ticked video without stopping">
-                  <Zap size={14} /> Run Full Pipeline ({enabledCount})
-                </button>
-              </>
+            {running ? (
+              <button className="btn on-color" onClick={onCancel}><Square size={14} fill="currentColor" /> Stop</button>
             ) : (
-              <button className="btn btn-danger" onClick={onCancel}>
-                <Square size={14} /> Stop Job
-              </button>
+              <div className="row">
+                <button className="btn on-color" disabled={job.busy || !queue.length} onClick={onAlignOnly}>Align only</button>
+                <button className="btn primary" disabled={job.busy || !queue.length} onClick={onRunPipeline}><Play size={15} fill="currentColor" /> Run full pipeline</button>
+              </div>
             )}
           </div>
-        </div>
 
-        <div style={{ marginTop: 10 }}>
-          <div style={{ display: "flex", justifyContent: "space-between", fontSize: 12, marginBottom: 6 }}>
-            <span>{jobState.message || "Ready"}</span>
-            <span className="mono">{pct}%</span>
+          <div className="run-visual">
+            <AlignVisual
+              progress={running ? job.progress : finished ? 1 : 0}
+              text={running ? `${percent}%` : finished ? sum.kept.toLocaleString() : String(queue.length)}
+              callouts={running || finished || cancelled ? [
+                { label: "Kept", value: sum.kept },
+                { label: "Quarantined", value: sum.quarantined },
+                { label: "Dropped early", value: sum.dropped },
+                { label: "Could not align", value: sum.align_failed },
+              ] : []}
+            />
           </div>
-          <div className="progress-track">
-            <div className="progress-fill" style={{ width: `${pct}%` }} />
-          </div>
-        </div>
 
-        {finished?.export && (
-          <div style={{ marginTop: 14, padding: 12, borderRadius: 8, background: "var(--green-bg)", border: "1px solid rgba(52,211,153,0.35)", fontSize: 12.5, display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
-            <div>
-              <strong>Dataset exported:</strong> {finished.export.kept_after_ranking} of {finished.export.total_source_pairs} pairs
-              {finished.export.tiles_created > 0 && ` • ${finished.export.tiles_created} tiles`}
-              {finished.export.val_pairs > 0 && ` • ${finished.export.val_pairs} validation pairs`}
-              <div className="mono" style={{ fontSize: 11.5, marginTop: 2, wordBreak: "break-all" }}>{finished.export.export_dir}</div>
-            </div>
-            <button className="btn btn-sm" onClick={onGoReview}>Review</button>
+          <div className="row between" style={{ marginBottom: 8 }}>
+            <span className="num">
+              {inRun && (running || finished) ? `${queue.filter((p) => runStatus(p, job, inRun).done).length} of ${plural(queue.length, "video")} done` : ""}
+            </span>
+            {inRun && <Elapsed job={job} />}
           </div>
-        )}
-        {finished?.failed?.length > 0 && (
-          <div style={{ marginTop: 10, padding: 12, borderRadius: 8, background: "var(--red-bg)", border: "1px solid rgba(248,113,113,0.45)", fontSize: 12.5 }}>
-            <strong>{finished.failed.length} video{finished.failed.length === 1 ? "" : "s"} failed and {finished.failed.length === 1 ? "was" : "were"} skipped:</strong>
-            {finished.failed.map((f) => (
-              <div key={f.pair_id} style={{ marginTop: 3 }}>{f.name} ({f.step}): {f.error}</div>
-            ))}
+          <div className="ruler" aria-hidden="true">
+            {queue.map((p) => {
+              const st = runStatus(p, job, inRun);
+              return <span key={p.id} className={st.now ? "now" : st.done ? "done" : st.error ? "failed" : ""} />;
+            })}
           </div>
-        )}
+        </section>
 
-        {/* Live Telemetry Counters */}
-        <div className="grid-5" style={{ marginTop: 14 }}>
-          <div className="stat-box">
-            <div className="stat-label">Kept Pairs</div>
-            <div className="stat-value" style={{ color: "var(--green)" }}>{liveCounts.kept || 0}</div>
-          </div>
-          <div className="stat-box">
-            <div className="stat-label">Quarantined</div>
-            <div className="stat-value" style={{ color: "var(--amber)" }}>{liveCounts.quarantined || 0}</div>
-          </div>
-          <div className="stat-box">
-            <div className="stat-label">Blend-Gated</div>
-            <div className="stat-value" style={{ color: "var(--purple)" }}>{liveSampling.live_blend_rejected || 0}</div>
-          </div>
-          <div className="stat-box">
-            <div className="stat-label">Dupes / Blank</div>
-            <div className="stat-value" style={{ color: "var(--text-dim)" }}>
-              {(liveSampling.dropped_duplicate || 0) + (liveSampling.dropped_low_info || 0)}
-            </div>
-          </div>
-          <div className="stat-box">
-            <div className="stat-label">Align Failed</div>
-            <div className="stat-value" style={{ color: "var(--red)" }}>{liveCounts.align_failed || 0}</div>
-          </div>
-        </div>
-      </div>
-
-      {/* Live Thumbnail Feed */}
-      <div className="card">
-        <div className="card-header">
-          <div>
-            <div className="card-title">Live Aligned Frame Stream</div>
-            <div className="card-sub">Click any card to open full-resolution Wipe / Flicker / Ghost inspection.</div>
-          </div>
-          {recentPairs.length > 0 && (
-            <button className="btn btn-sm" onClick={() => onOpenReview(recentPairs[0].pair_name, recentPairs[0].filename)}>
-              Open Review Studio →
-            </button>
-          )}
-        </div>
-
-        {recentPairs.length === 0 ? (
-          <div style={{ padding: 28, textAlign: "center", color: "var(--text-dim)", background: "var(--bg)", borderRadius: 8, border: "1px dashed var(--border)" }}>
-            Aligned pairs will stream here in real time as the pipeline runs.
-          </div>
-        ) : (
-          <div className="thumb-grid">
-            {recentPairs.slice(0, 24).map((item) => (
-              <div
-                key={`${item.pair_name}-${item.filename}`}
-                className="thumb-card"
-                onClick={() => onOpenReview(item.pair_name, item.filename)}
-              >
-                <img
-                  src={alignedPreviewUrl(config.output_dir, item.pair_name, item.filename, "hr")}
-                  alt={item.filename}
-                  loading="lazy"
-                />
-                <div className="thumb-meta">
-                  <span className="mono" style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                    {item.filename.replace(/\.png$/, "")}
-                  </span>
-                  <span className={`badge ${item.status === "kept" ? "badge-ok" : "badge-warn"}`}>
-                    {item.align?.ncc_after?.toFixed(2) ?? "?"}
-                  </span>
+        <section className="card" style={{ display: "flex", flexDirection: "column" }}>
+          <h2 className="title" style={{ marginBottom: 8 }}>Videos</h2>
+          <div className="list" style={{ overflowY: "auto", flex: "1 1 0", minHeight: 220 }}>
+            {queue.map((p) => {
+              const st = runStatus(p, job, inRun);
+              const c = inRun ? job.pairs?.[p.id]?.counts : null;
+              return (
+                <div key={p.id} className="item">
+                  <div className="grow">
+                    <div className="item-name ellipsis">{p.name}</div>
+                    {st.error ? (
+                      <div className="small" style={{ color: "var(--red-ink)", overflowWrap: "anywhere" }}>{st.error}</div>
+                    ) : c && <div className="small dim num">{c.kept} kept, {c.quarantined} quarantined</div>}
+                  </div>
+                  <span className={`tag ${st.tone}`}>{st.text}</span>
                 </div>
-              </div>
-            ))}
+              );
+            })}
+            {!queue.length && <p className="dim">None ticked.</p>}
           </div>
-        )}
+          {!running && !finished && hasOld && (
+            <div className="notice soft small" style={{ marginTop: 12 }}>Running again aligns every frame from scratch. Frames you quarantined by hand can come back.</div>
+          )}
+        </section>
       </div>
 
-      {/* Console Log */}
-      <div className="card">
-        <div className="card-header" style={{ marginBottom: 8 }}>
-          <div className="card-title"><Terminal size={14} color="var(--accent)" /> Activity Log</div>
+      {finished && (
+        <div className={`notice ${result.failed?.length ? "" : "good"} row between wrap`}>
+          <div className="grow">
+            {result.failed?.length > 0 && <div><strong>{plural(result.failed.length, "video")} failed and {result.failed.length === 1 ? "was" : "were"} skipped.</strong> The reason is next to each one above.</div>}
+            {result.export && <div>Saved in {result.export.export_dir}</div>}
+            {!result.export && !result.failed?.length && <div>Every video aligned.</div>}
+          </div>
+          <div className="row">
+            {result.export && (
+              <button className="btn on-color" onClick={() => openFolder(result.export.export_dir).catch((e) => notify(e.message, { error: true }))}>
+                <FolderOpen size={16} /> Open folder
+              </button>
+            )}
+            <button className="btn on-color" onClick={() => onGo("review")}>Review frames</button>
+          </div>
         </div>
-        <div ref={logRef} className="log-box">
-          {logs.length === 0 ? (
-            <div style={{ color: "var(--text-muted)" }}>No activity yet.</div>
-          ) : (
-            logs.map((l, i) => (
-              <div key={i} style={{ color: l.type === "error" || l.level === "error" ? "var(--red)" : undefined }}>
-                {l.message || l.error || JSON.stringify(l)}
-              </div>
-            ))
-          )}
+      )}
+
+      {frames.length > 0 && (
+        <section className="card">
+          <div className="card-head"><h2 className="title">Latest frames</h2><span className="dim small">Click one to inspect it</span></div>
+          <div className="thumbs">
+            {frames.slice(0, 18).map((f) => (
+              <button key={`${f.pair_name}/${f.filename}`} className="thumb" title={f.filename} onClick={() => onOpenFrame(f.pair_name, f.filename)}>
+                <img src={alignedPreviewUrl(config.output_dir, f.pair_name, f.filename, "hr", { width: 320, version })} alt={f.filename} loading="lazy" />
+                <em className={f.status === "kept" ? "" : "q"}>{f.status === "kept" ? "Kept" : "Quarantined"}</em>
+              </button>
+            ))}
+          </div>
+        </section>
+      )}
+
+      <details className="card tool">
+        <summary><span className="title">Activity log</span><ChevronDown size={18} /></summary>
+        <div className="log num" ref={log} style={{ marginTop: 14 }}>
+          {logs.length ? logs.map((l, i) => (
+            <div key={i} className={l.type === "error" || l.level === "error" ? "bad" : ""}>{l.message || l.error}</div>
+          )) : "Nothing has run yet."}
         </div>
-      </div>
+      </details>
     </div>
   );
 }

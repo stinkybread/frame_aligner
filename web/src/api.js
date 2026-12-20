@@ -53,7 +53,7 @@ export function parseTimeInput(str) {
   return Number(s);
 }
 
-export function syncPreviewUrl(outputDir, pairId, tLr, mode = "lr", exactMatch = true, applyAlign = false) {
+export function syncPreviewUrl(outputDir, pairId, tLr, mode = "lr", exactMatch = true, applyAlign = false, version = 0) {
   const q = new URLSearchParams({
     output_dir: outputDir,
     pair_id: pairId,
@@ -61,16 +61,36 @@ export function syncPreviewUrl(outputDir, pairId, tLr, mode = "lr", exactMatch =
     mode,
     exact_match: String(exactMatch),
     apply_align: String(applyAlign),
+    v: String(version),
   });
   return `/api/preview/sync?${q.toString()}`;
 }
 
-export function alignedPreviewUrl(outputDir, pairName, filename, view = "lr") {
+/** `version` changes after each run so the browser never shows a frame from an earlier one. */
+export function alignedPreviewUrl(outputDir, pairName, filename, view = "lr", { width = 0, version = 0 } = {}) {
   const q = new URLSearchParams({
     output_dir: outputDir,
     pair_name: pairName,
     filename,
     view,
+    v: String(version),
   });
+  if (width) q.set("w", String(width));
   return `/api/preview/aligned?${q.toString()}`;
+}
+
+export const samePath = (a, b) => {
+  const norm = (p) => (p || "").trim().replace(/[\\/]+$/, "").toLowerCase();
+  return norm(a) === norm(b);
+};
+
+export const joinPath = (dir, name) => {
+  const sep = dir.includes("\\") || !dir.includes("/") ? "\\" : "/";
+  return `${dir.replace(/[\\/]+$/, "")}${sep}${name}`;
+};
+
+export const plural = (n, word) => `${n.toLocaleString()} ${word}${n === 1 ? "" : "s"}`;
+
+export function openFolder(path) {
+  return apiJson("/api/open-folder", { method: "POST", body: JSON.stringify({ path }) });
 }

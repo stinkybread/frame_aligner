@@ -1,0 +1,229 @@
+import React, { useEffect, useMemo, useState } from "react";
+import { ArchiveRestore, ChevronDown, ChevronLeft, ChevronRight, ShieldAlert } from "lucide-react";
+import { alignedPreviewUrl, apiJson, fmtTimeMs } from "../api";
+import { Field, Segmented, Select } from "./fields";
+import WipeCompare from "./WipeCompare";
+
+const METHODS = [["coupled_regrade", "Tone curve + 3×3"], ["lab_meanstd", "Lab mean-std"], ["lab_pdf", "Lab PDF"], ["histogram", "RGB histogram"], ["reinhard", "Reinhard"]];
+const STRIP = 11;
+
+export default function ReviewView({ config, setConfig, target, setTarget, version, summary, onCounts, onGo, notify }) {
+  const names = config.pairs.map((p) => p.name);
+  // Open on a video that actually has frames
+  const pairName = names.includes(target.pairName) ? target.pairName
+    : names.find((n) => (summary[n]?.kept || 0) + (summary[n]?.quarantined || 0) > 0) || names[0] || "";
+  const [records, setRecords] = useState(null);
+  const [filter, setFilter] = useState("all");
+  const [sort, setSort] = useState("time");
+  const [file, setFile] = useState(target.filename || "");
+  const [left, setLeft] = useState("lr");
+  const [method, setMethod] = useState(config.color.method);
+  const [variant, setVariant] = useState("LR_HRColor");
+  const [test, setTest] = useState(null);
+  const [testing, setTesting] = useState(false);
+
+  const load = () => {
+    if (!pairName) return setRecords([]);
+    apiJson(`/api/pairs/${encodeURIComponent(pairName)}/records?${new URLSearchParams({ output_dir: config.output_dir })}`)
+      .then((d) => setRecords(d.records || []))
+      .catch((e) => { setRecords([]); notify(e.message, { error: true }); });
+  };
+  useEffect(() => { setRecords(null); load(); }, [pairName, config.output_dir, version]);
+
+  const shown = useMemo(() => {
+    let list = (records || []).filter((r) => r.status !== "align_failed");
+    if (filter === "ghost") list = list.filter((r) => (r.qc?.ghost_score || 0) >= 0.12);
+    else if (filter !== "all") list = list.filter((r) => r.status === filter);
+    if (sort === "match") list = [...list].sort((a, b) => (a.align?.ncc_after || 0) - (b.align?.ncc_after || 0));
+    if (sort === "ghost") list = [...list].sort((a, b) => (b.qc?.ghost_score || 0) - (a.qc?.ghost_score || 0));
+    return list;
+  }, [records, filter, sort]);
+
+  const at = Math.max(0, shown.findIndex((r) => r.filename === file));
+  const rec = shown[at];
+  const go = (i) => { if (shown[i]) { setFile(shown[i].filename); setTest(null); } };
+
+  const all = (records || []).filter((r) => r.status !== "align_failed");
+  const count = (s) => all.filter((r) => r.status === s).length;
+
+  const toggle = async () => {
+    if (!rec) return;
+    const out = rec.status === "kept";
+    // When the frame leaves the current filter, carry on from its neighbour instead of jumping to the start
+    const neighbour = shown[at + 1] || shown[at - 1];
+    try {
+      await apiJson(`/api/pairs/${encodeURIComponent(pairName)}/quarantine`, {
+        method: "POST",
+        body: JSON.stringify({ output_dir: config.output_dir, filename: rec.filename, quarantine: out }),
+      });
+      const next = records.map((r) => (r.filename === rec.filename ? { ...r, status: out ? "quarantined" : "kept" } : r));
+      setRecords(next);
+      onCounts(pairName, next);
+      if ((filter === "kept" || filter === "quarantined") && neighbour) setFile(neighbour.filename);
+    } catch (e) {
+      notify(e.message, { error: true });
+    }
+  };
+
+  useEffect(() => {
+    const onKey = (e) => {
+      if (/INPUT|SELECT/.test(e.target.tagName) || e.target.closest?.(".drawer") || e.ctrlKey || e.metaKey) return;
+      if (e.key === "ArrowRight") go(at + 1);
+      else if (e.key === "ArrowLeft") go(at - 1);
+      else if (e.key.toLowerCase() === "q" && !e.repeat) toggle();
+      else return;
+      e.preventDefault();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  });
+
+  const restoreAll = async () => {
+    try {
+      const d = await apiJson(`/api/pairs/${encodeURIComponent(pairName)}/restore-all`, { method: "POST", body: JSON.stringify({ path: config.output_dir }) });
+      const next = records.map((r) => (r.status === "quarantined" ? { ...r, status: "kept" } : r));
+      setRecords(next);
+      onCounts(pairName, next);
+      notify(`Restored ${d.restored} frames.`);
+    } catch (e) {
+      notify(e.message, { error: true });
+    }
+  };
+
+  const tryGrade = async () => {
+    setTesting(true);
+    try {
+      const d = await apiJson("/api/preview/color-live", {
+        method: "POST",
+        body: JSON.stringify({ output_dir: config.output_dir, pair_name: pairName, filename: rec.filename, variant, color: { ...config.color, method } }),
+      });
+      setTest({ ...d, variant, filename: rec.filename });
+    } catch (e) {
+      notify(e.message, { error: true });
+    } finally {
+      setTesting(false);
+    }
+  };
+
+  const picker = names.length > 0 && (
+    <Select aria-label="Video" style={{ width: "auto", maxWidth: 280 }} value={pairName} onChange={(v) => { setTarget({ pairName: v, filename: "" }); setFile(""); setTest(null); }} options={names.map((n) => [n, n])} />
+  );
+
+  if (records !== null && !all.length) {
+    return (
+      <div className="page-in">
+        <section className="card">
+          <div className="card-head"><h1 className="title">Review frames</h1>{picker}</div>
+          <div className="empty">{pairName ? `${pairName} has no aligned frames yet. ` : "No videos yet. "}
+            <button className="link" onClick={() => onGo(pairName ? "run" : "videos")}>{pairName ? "Go to Run" : "Add videos"}</button>
+          </div>
+        </section>
+      </div>
+    );
+  }
+
+  const img = (view, f = rec?.filename, opts = {}) => alignedPreviewUrl(config.output_dir, pairName, f, view, { version, ...opts });
+  const graded = Boolean(rec?.color?.LR_HRColor);
+  const useGraded = graded && left === "graded";
+  const liveTest = test && test.filename === rec?.filename ? test : null;
+  const lrUrl = liveTest?.variant === "LR_HRColor" ? liveTest.image_data_url : rec && img(useGraded ? "variant:LR_HRColor" : "lr");
+  const hrUrl = liveTest?.variant === "HR_LRColor" ? liveTest.image_data_url : rec && img("hr");
+  const start = Math.max(0, Math.min(at - Math.floor(STRIP / 2), shown.length - STRIP));
+  const ghost = rec?.qc?.ghost_score || 0;
+
+  return (
+    <div className="page-in">
+      <div className="row between wrap">
+        <div className="row wrap">
+          {picker}
+          <Segmented
+            label="Show"
+            value={filter}
+            onChange={(f) => { setFilter(f); setTest(null); }}
+            options={[["all", `All ${all.length}`], ["kept", `Kept ${count("kept")}`], ["quarantined", `Quarantined ${count("quarantined")}`], ["ghost", "Ghosting"]]}
+          />
+        </div>
+        <div className="row">
+          {count("quarantined") > 0 && <button className="btn" onClick={restoreAll}>Restore all quarantined</button>}
+          <Select aria-label="Sort" style={{ width: "auto" }} value={sort} onChange={setSort} options={[["time", "In time order"], ["match", "Weakest alignment first"], ["ghost", "Strongest ghosting first"]]} />
+        </div>
+      </div>
+
+      {!rec ? (
+        <div className="empty">{records === null ? "Loading frames" : "No frames match this filter."}</div>
+      ) : (
+        <div className="split g-review">
+          <section className="card" style={{ padding: 18 }}>
+            <WipeCompare
+              lrUrl={lrUrl}
+              hrUrl={hrUrl}
+              overlayUrl={img("overlay")}
+              diffUrl={img("diff")}
+              ghostUrl={img("ghost")}
+              leftLabel={liveTest?.variant === "LR_HRColor" ? "LR, test regrade" : useGraded ? "LR, regraded" : "LR"}
+              rightLabel={liveTest?.variant === "HR_LRColor" ? "HR, test regrade" : "HR"}
+              extra={graded && <Segmented label="LR version" value={left} onChange={(v) => { setLeft(v); setTest(null); }} options={[["lr", "Original LR"], ["graded", "Regraded LR"]]} />}
+            />
+            <div className="row" style={{ marginTop: 14 }}>
+              <button className="btn icon sm" aria-label="Previous frame" disabled={at === 0} onClick={() => go(at - 1)}><ChevronLeft size={17} /></button>
+              <div className="strip grow">
+                {shown.slice(start, start + STRIP).map((r) => (
+                  <button key={r.filename} className={`thumb ${r === rec ? "active" : ""}`} title={r.filename} aria-label={`${r.filename}, ${r.status}`} aria-current={r === rec} onClick={(e) => { go(shown.indexOf(r)); e.currentTarget.blur(); }}>
+                    <img src={img("lr", r.filename, { width: 180 })} alt="" loading="lazy" />
+                    {r.status === "quarantined" && <span style={{ position: "absolute", inset: "auto 0 0 0", height: 5, background: "var(--orange)" }} />}
+                  </button>
+                ))}
+              </div>
+              <button className="btn icon sm" aria-label="Next frame" disabled={at >= shown.length - 1} onClick={() => go(at + 1)}><ChevronRight size={17} /></button>
+            </div>
+          </section>
+
+          <aside className="stack">
+            <section className="card">
+              <div className="row between" style={{ marginBottom: 14 }}>
+                <span className="title num">{at + 1} <span className="dim">of {shown.length}</span></span>
+                <span className={`tag ${rec.status === "kept" ? "ok" : "warn"}`}>{rec.status === "kept" ? "Kept" : "Quarantined"}</span>
+              </div>
+              <button className={`btn ${rec.status === "kept" ? "" : "primary"}`} style={{ width: "100%" }} onClick={toggle}>
+                {rec.status === "kept" ? <><ShieldAlert size={16} /> Quarantine</> : <><ArchiveRestore size={16} /> Keep this frame</>}
+              </button>
+              <dl className="facts num" style={{ marginTop: 18 }}>
+                <dt>File</dt><dd>{rec.filename}</dd>
+                <dt>LR time</dt><dd>{fmtTimeMs(rec.t_lr)}</dd>
+                <dt>HR time</dt><dd>{fmtTimeMs(rec.t_hr)}</dd>
+                <dt>LR size</dt><dd>{rec.align?.lr_width}×{rec.align?.lr_height}</dd>
+                <dt>Alignment</dt><dd>{rec.align?.ncc_before?.toFixed(3)} to {rec.align?.ncc_after?.toFixed(3)}</dd>
+                <dt>Method</dt><dd>{rec.align?.method_used}</dd>
+                <dt>Ghosting</dt><dd style={{ color: ghost >= config.qc.ghost_strong_alpha ? "var(--red-ink)" : undefined }}>{ghost.toFixed(3)}</dd>
+                <dt>Shifted, foreign</dt><dd>{(rec.qc?.shifted_alpha || 0).toFixed(2)}, {(rec.qc?.foreign_alpha || 0).toFixed(2)}</dd>
+                <dt>Colour blend</dt><dd>{((rec.qc?.color_ghost_share || 0) * 100).toFixed(1)}%</dd>
+                {rec.qc?.reasons?.length > 0 && <><dt>Flagged for</dt><dd style={{ color: "var(--orange-ink)" }}>{rec.qc.reasons.join(", ")}</dd></>}
+              </dl>
+              <p className="dim small" style={{ marginTop: 16 }}>Arrow keys step through frames, Q quarantines or restores, F flickers.</p>
+            </section>
+
+            <details className="card tool">
+              <summary><span>Try a regrade</span><ChevronDown size={17} /></summary>
+              <div className="stack" style={{ marginTop: 14 }}>
+                <Field label="Direction"><Select value={variant} onChange={setVariant} options={[["LR_HRColor", "LR to HR colours"], ["HR_LRColor", "HR to LR colours"]]} /></Field>
+                <Field label="Method"><Select value={method} onChange={setMethod} options={METHODS} /></Field>
+                <button className="btn" disabled={testing} onClick={tryGrade}>{testing ? "Regrading" : "Try on this frame"}</button>
+                {liveTest && (
+                  <div className="small">
+                    <span className="num">Colour error {liveTest.report.delta_before} to {liveTest.report.delta_after}.</span>{" "}
+                    <button className="link" onClick={() => setTest(null)}>Clear</button>
+                  </div>
+                )}
+                {method !== config.color.method && (
+                  <button className="link small" style={{ textAlign: "left" }} onClick={() => { setConfig((p) => ({ ...p, color: { ...p.color, method } })); notify("Saved. The next run uses this method."); }}>
+                    Use this method for the project
+                  </button>
+                )}
+              </div>
+            </details>
+          </aside>
+        </div>
+      )}
+    </div>
+  );
+}

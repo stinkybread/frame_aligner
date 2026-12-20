@@ -35,6 +35,9 @@ class JobRunner:
             "finished_at": None,
             "result": None,
             "error": None,
+            "output_dir": "",
+            "pair_id": None,
+            "pairs": {},
         }
 
     def attach_loop(self, loop: asyncio.AbstractEventLoop) -> None:
@@ -49,6 +52,19 @@ class JobRunner:
     def disconnect(self, ws: WebSocket) -> None:
         self._clients.discard(ws)
 
+    def _track_pair(self, event: dict) -> None:
+        """Keep per-video status so a refreshed browser can rebuild the whole queue."""
+        pid = event.get("pair_id")
+        if not pid or event.get("type") not in ("progress", "pair_item", "pair_state"):
+            return
+        patch = {k: event[k] for k in ("counts", "sampling", "state", "error") if event.get(k)}
+        if event["type"] == "progress":
+            self.state["pair_id"] = pid
+        if patch:
+            # Replace rather than mutate: other threads may be serialising the old dict
+            pairs = self.state.get("pairs") or {}
+            self.state["pairs"] = {**pairs, pid: {**pairs.get(pid, {}), **patch}}
+
     def _broadcast_sync(self, event: dict) -> None:
         event.setdefault("ts", round(time.time(), 3))
         if event.get("type") in ("log", "error", "done"):
@@ -57,6 +73,8 @@ class JobRunner:
             self.state["stage"] = event.get("stage", self.state["stage"])
             self.state["progress"] = event.get("progress", self.state["progress"])
             self.state["message"] = event.get("message", self.state["message"])
+
+        self._track_pair(event)
 
         loop = self._loop
         if loop is None or loop.is_closed():
@@ -92,7 +110,12 @@ class JobRunner:
         self._broadcast_sync({"type": "log", "message": "Cancellation requested..."})
         return True
 
-    def start(self, job_type: str, target_fn: Callable[[Callable[[dict], None], Callable[[], bool]], Any]) -> bool:
+    def start(
+        self,
+        job_type: str,
+        target_fn: Callable[[Callable[[dict], None], Callable[[], bool]], Any],
+        output_dir: str = "",
+    ) -> bool:
         with self._lock:
             if self.state["running"]:
                 return False
@@ -107,6 +130,9 @@ class JobRunner:
                 "finished_at": None,
                 "result": None,
                 "error": None,
+                "output_dir": output_dir,
+                "pair_id": None,
+                "pairs": {},
             }
 
         self._broadcast_sync({"type": "job_started", "job_type": job_type, "state": dict(self.state)})

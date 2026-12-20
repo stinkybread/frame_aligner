@@ -6,6 +6,9 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import os
+import subprocess
+import sys
 from pathlib import Path
 from typing import List, Optional
 
@@ -167,6 +170,22 @@ def native_browse(req: BrowseRequest):
         raise HTTPException(status_code=500, detail=f"Dialog unavailable: {exc}")
 
 
+@app.post("/api/open-folder")
+def open_folder(req: PathRequest):
+    """Show an existing folder in the system file manager. Folders only, never files."""
+    p = Path(req.path)
+    if not p.is_dir():
+        raise HTTPException(status_code=404, detail=f"Folder not found: {req.path}")
+    try:
+        if sys.platform == "win32":
+            os.startfile(str(p))  # noqa: S606 - directory checked above
+        else:
+            subprocess.Popen(["open" if sys.platform == "darwin" else "xdg-open", str(p)])
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Could not open the folder: {exc}")
+    return {"ok": True}
+
+
 @app.post("/api/detect-sibling")
 def detect_sibling(req: DetectSiblingRequest):
     """If user picks .../LR, auto-discover sibling .../HR (or vice versa)."""
@@ -215,7 +234,7 @@ def _build_project_payload(ws: ProjectWorkspace, cfg: PipelineConfig) -> dict:
     sync_map = {}
     records_summary = {}
     for p in cfg.pairs:
-        s = ws.load_sync(p.id, expected_lr=p.lr_path, expected_hr=p.hr_path)
+        s = ws.load_pair_sync(p)
         if s:
             sync_map[p.id] = s
         recs = ws.load_records(p.name)
@@ -320,13 +339,15 @@ def _sync_targets(ws, targets, cfg, emit, is_cancelled, reuse_cached=False):
             break
         tag = f"[{i+1}/{n}]"
         if reuse_cached:
-            cached = ws.load_sync(pair.id, expected_lr=pair.lr_path, expected_hr=pair.hr_path)
+            cached = ws.load_pair_sync(pair)
             if cached and cached.get("solution", {}).get("ok"):
                 emit({"type": "log", "message": f"{tag} {pair.name}: already synced, reusing it"})
                 synced.append(pair)
+                emit({"type": "pair_state", "pair_id": pair.id, "state": "synced"})
                 continue
 
         emit({"type": "log", "message": f"{tag} Analyzing sync for {pair.name}..."})
+        emit({"type": "pair_state", "pair_id": pair.id, "state": "syncing"})
         pair_emit = _scaled_emit(emit, i / n, (i + 1) / n, prefix=f"Sync {i+1}/{n} - {pair.name}: ")
         pair_emit({"type": "progress", "pair_id": pair.id, "stage": "sync", "message": "Probing", "progress": 0.0})
         try:
@@ -338,7 +359,9 @@ def _sync_targets(ws, targets, cfg, emit, is_cancelled, reuse_cached=False):
             error = str(exc) or type(exc).__name__
         if error is None:
             synced.append(pair)
+            emit({"type": "pair_state", "pair_id": pair.id, "state": "synced"})
         else:
+            emit({"type": "pair_state", "pair_id": pair.id, "state": "failed", "error": error})
             failed.append({"pair_id": pair.id, "name": pair.name, "step": "sync", "error": error})
             emit({"type": "log", "level": "error", "message": f"{tag} Sync failed for {pair.name}, skipping it: {error}"})
     return synced, failed
@@ -356,16 +379,30 @@ def _align_targets(ws, targets, cfg, emit, is_cancelled):
             break
         tag = f"[{i+1}/{n}]"
         emit({"type": "log", "message": f"{tag} Running alignment pipeline on {pair.name}..."})
-        pair_emit = _scaled_emit(emit, i / n, (i + 1) / n, prefix=f"Align {i+1}/{n} - ")
-        pair_emit({"type": "progress", "pair_id": pair.id, "stage": "process", "message": pair.name, "progress": 0.0})
+        emit({"type": "pair_state", "pair_id": pair.id, "state": "aligning"})
+        video_emit = _scaled_emit(emit, i / n, (i + 1) / n, prefix=f"Align {i+1}/{n} - ")
+        cached = ws.load_pair_sync(pair)
+        if cached and cached.get("solution", {}).get("ok"):
+            pair_emit = video_emit
+        else:
+            # This video still needs syncing: give that the first slice so progress never runs backwards
+            sync_emit, frame_emit = _scaled_emit(video_emit, 0.0, 0.15), _scaled_emit(video_emit, 0.15, 1.0)
+
+            def pair_emit(event, _sync=sync_emit, _frames=frame_emit):
+                (_sync if event.get("stage") == "sync" else _frames)(event)
+
+        video_emit({"type": "progress", "pair_id": pair.id, "stage": "process", "message": pair.name, "progress": 0.0})
         try:
             summary = run_align_for_pair(ws, pair, cfg, cancel_check=is_cancelled, emit=pair_emit)
         except Exception as exc:
             error = str(exc) or type(exc).__name__
             failed.append({"pair_id": pair.id, "name": pair.name, "step": "align", "error": error})
+            emit({"type": "pair_state", "pair_id": pair.id, "state": "failed", "error": error})
             emit({"type": "log", "level": "error", "message": f"{tag} Alignment failed for {pair.name}, skipping it: {error}"})
             continue
         summaries.append(summary)
+        if not is_cancelled():
+            emit({"type": "pair_state", "pair_id": pair.id, "state": "done", "counts": summary["counts"]})
         emit({"type": "log", "message": f"{tag} Finished {pair.name}: {summary['counts']}"})
     return summaries, failed
 
@@ -402,7 +439,7 @@ def start_sync_job(req: ProjectActionRequest):
         synced, failed = _sync_targets(ws, targets, cfg, emit, is_cancelled)
         return {"output_dir": project_dir, "synced": [p.id for p in synced], "failed": failed}
 
-    if not runner.start("sync", _task):
+    if not runner.start("sync", _task, project_dir):
         raise HTTPException(status_code=409, detail="Another job is already running")
     return {"started": True, "job_type": "sync", "count": len(targets)}
 
@@ -427,7 +464,7 @@ def start_pipeline_job(req: ProjectActionRequest):
             raise RuntimeError("No video could be aligned. " + _failure_text(failed))
         return {"output_dir": project_dir, "pairs": summaries, "failed": failed}
 
-    if not runner.start("align", _task):
+    if not runner.start("align", _task, project_dir):
         raise HTTPException(status_code=409, detail="Another job is already running")
     return {"started": True, "job_type": "align", "count": len(targets)}
 
@@ -492,7 +529,7 @@ def start_full_pipeline_job(req: ProjectActionRequest):
         ).to_dict()
         return result
 
-    if not runner.start("pipeline", _task):
+    if not runner.start("pipeline", _task, project_dir):
         raise HTTPException(status_code=409, detail="Another job is already running")
     return {"started": True, "job_type": "pipeline", "count": len(targets)}
 
@@ -502,6 +539,7 @@ def start_export_job(req: ExportRequest):
     cfg = req.config
     if not cfg.output_dir:
         raise HTTPException(status_code=400, detail="output_dir is required")
+    project_dir = cfg.output_dir
     ws = ProjectWorkspace(cfg.output_dir)
     ws.save_config(cfg)
 
@@ -522,7 +560,7 @@ def start_export_job(req: ExportRequest):
         res = export_dataset(aligned_dirs, export_path, cfg.align.scale, cfg.curation, progress_cb=_pcb)
         return res.to_dict()
 
-    if not runner.start("export", _task):
+    if not runner.start("export", _task, project_dir):
         raise HTTPException(status_code=409, detail="Another job is already running")
     return {"started": True, "job_type": "export"}
 
@@ -600,12 +638,18 @@ def preview_aligned(
     pair_name: str = Query(...),
     filename: str = Query(...),
     view: str = Query("lr"),
+    w: int = Query(0, ge=0, le=1920),   # optional thumbnail width
 ):
     ws = ProjectWorkspace(output_dir)
     cfg = ws.load_config()
     jpg = render_aligned_view(ws, pair_name, filename, view=view, cfg=cfg)
     if not jpg:
         raise HTTPException(status_code=404, detail="Frame preview not found")
+    if w:
+        img = cv2.imdecode(np.frombuffer(jpg, np.uint8), cv2.IMREAD_COLOR)
+        if img is not None and img.shape[1] > w:
+            h = max(1, round(img.shape[0] * w / img.shape[1]))
+            jpg = encode_jpeg_bytes(cv2.resize(img, (w, h), interpolation=cv2.INTER_AREA), 82)
     return Response(content=jpg, media_type="image/jpeg")
 
 

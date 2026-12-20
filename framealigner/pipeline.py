@@ -158,6 +158,10 @@ def list_known_projects() -> dict:
     }
 
 
+def _pair_window(pair: VideoPairSpec) -> tuple:
+    return (pair.lr_start, pair.lr_end, pair.hr_start, pair.hr_end)
+
+
 class ProjectWorkspace:
     """Manages persistent state and artifacts on disk for a FrameAligner project."""
 
@@ -202,12 +206,20 @@ class ProjectWorkspace:
     def sync_file(self, pair_id: str) -> Path:
         return self.sync_dir / f"{pair_id}.json"
 
-    def save_sync(self, pair_id: str, lr_info: VideoInfo, hr_info: VideoInfo, sol: SyncSolution) -> None:
+    def save_sync(
+        self,
+        pair_id: str,
+        lr_info: VideoInfo,
+        hr_info: VideoInfo,
+        sol: SyncSolution,
+        window: Optional[tuple] = None,
+    ) -> None:
         payload = {
             "pair_id": pair_id,
             "lr_info": lr_info.to_dict(),
             "hr_info": hr_info.to_dict(),
             "solution": sol.to_dict(),
+            "window": list(window) if window is not None else None,
             "updated": time.time(),
         }
         with open(self.sync_file(pair_id), "w", encoding="utf-8") as f:
@@ -218,6 +230,7 @@ class ProjectWorkspace:
         pair_id: str,
         expected_lr: Optional[str] = None,
         expected_hr: Optional[str] = None,
+        expected_window: Optional[tuple] = None,
     ) -> Optional[dict]:
         p = self.sync_file(pair_id)
         if not p.exists():
@@ -234,7 +247,17 @@ class ProjectWorkspace:
             return None
         if expected_hr and cached_hr and _norm_path_key(cached_hr) != _norm_path_key(expected_hr):
             return None
+        # A sync solved for a different trim range no longer applies (older caches have no window)
+        if expected_window is not None and data.get("window") is not None:
+            if list(data["window"]) != list(expected_window):
+                return None
         return data
+
+    def load_pair_sync(self, pair: VideoPairSpec) -> Optional[dict]:
+        """Cached sync for this pair, only if it matches the pair's current files and trim range."""
+        return self.load_sync(
+            pair.id, expected_lr=pair.lr_path, expected_hr=pair.hr_path, expected_window=_pair_window(pair),
+        )
 
     def records_file(self, pair_name: str) -> Path:
         return self.pair_dir(pair_name) / "records.json"
@@ -327,8 +350,8 @@ def run_sync_for_pair(
         cache_dir=ws.cache_dir,
         progress_cb=_pcb,
     )
-    ws.save_sync(pair.id, lr_info, hr_info, sol)
-    return ws.load_sync(pair.id, expected_lr=pair.lr_path, expected_hr=pair.hr_path)
+    ws.save_sync(pair.id, lr_info, hr_info, sol, window=_pair_window(pair))
+    return ws.load_pair_sync(pair)
 
 
 def run_align_for_pair(
@@ -345,7 +368,7 @@ def run_align_for_pair(
     """
     _validate_pair_paths(pair)
     t0 = time.time()
-    sync_data = ws.load_sync(pair.id, expected_lr=pair.lr_path, expected_hr=pair.hr_path)
+    sync_data = ws.load_pair_sync(pair)
     if sync_data is None or not sync_data.get("solution", {}).get("ok"):
         sync_data = run_sync_for_pair(ws, pair, cfg, emit=emit)
 
@@ -496,9 +519,11 @@ def get_sync_preview_bundle(
       - apply_align=True: also runs our ground-up sub-pixel aligner on the preview
         frame so users can verify final pixel lock before running the full movie.
     """
+    sync_path = ws.sync_file(pair.id)
     key = (
         str(ws.root),
         pair.id,
+        sync_path.stat().st_mtime_ns if sync_path.exists() else 0,  # never preview an older sync
         _norm_path_key(pair.lr_path),
         _norm_path_key(pair.hr_path),
         round(float(t_lr), 3),
@@ -511,7 +536,7 @@ def get_sync_preview_bundle(
             _SYNC_PREVIEW_CACHE.move_to_end(key)
             return cached
 
-    sync_data = ws.load_sync(pair.id, expected_lr=pair.lr_path, expected_hr=pair.hr_path)
+    sync_data = ws.load_pair_sync(pair)
     if not sync_data:
         return None
     sol = SyncSolution.from_dict(sync_data["solution"])
