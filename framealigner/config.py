@@ -134,6 +134,8 @@ class QCConfig(BaseModel):
     ghost_check_color_consistency: bool = False
     ghost_color_share_thr: float = 0.16
 
+    enable_content_check: bool = True     # LR and HR must show the same thing everywhere
+
     # Alignment artifact QC
     enable_artifact_qc: bool = True
     black_border_threshold: int = 10

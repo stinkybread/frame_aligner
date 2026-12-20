@@ -15,6 +15,7 @@ const GROUPS = [
     sel("preprocess", "deinterlace_mode", "Deinterlace", [["auto", "Auto-detect"], ["none", "Off"], ["lr", "LR only"], ["hr", "HR only"], ["both", "Both"]]),
     tog("sampling", "enable_live_blend_gate", "Blend gate", "Rejects field and telecine blends before alignment"),
     tog("qc", "enable_ghost_check", "Ghost quarantine", "Sets aside frames with ghosting; you can restore them"),
+    tog("qc", "enable_content_check", "Different picture check", "Sets aside frames where LR and HR don't show the same thing, such as credits in another font"),
     tog("sync", "enable_mutual_fov", "Match field of view", "Handles 4:3 against 16:9, pan-and-scan and stretched pixels"),
   ]],
   ["Colour", [

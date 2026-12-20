@@ -6,6 +6,7 @@ import WipeCompare from "./WipeCompare";
 
 const METHODS = [["coupled_regrade", "Tone curve + 3×3"], ["lab_meanstd", "Lab mean-std"], ["lab_pdf", "Lab PDF"], ["histogram", "RGB histogram"], ["reinhard", "Reinhard"]];
 const STRIP = 11;
+const REASONS = { different_content: "LR and HR show different things" };
 
 /** Frames whose LR-to-HR offset differs from the frames around them: a repeated drawing, or a real edit. */
 function oddTiming(records) {
@@ -17,7 +18,7 @@ function oddTiming(records) {
   return new Set(odd.map((r) => r.filename));
 }
 
-export default function ReviewView({ config, setConfig, target, setTarget, version, summary, onCounts, onGo, notify }) {
+export default function ReviewView({ config, setConfig, target, setTarget, version, summary, job, onCounts, onRecheck, onCancel, onGo, notify }) {
   const names = config.pairs.map((p) => p.name);
   // Open on a video that actually has frames
   const pairName = names.includes(target.pairName) ? target.pairName
@@ -48,6 +49,7 @@ export default function ReviewView({ config, setConfig, target, setTarget, versi
   const shown = useMemo(() => {
     let list = (records || []).filter((r) => r.status !== "align_failed");
     if (filter === "ghost") list = list.filter((r) => (r.qc?.ghost_score || 0) >= 0.12);
+    else if (filter === "different") list = list.filter((r) => r.qc?.different_content);
     else if (filter === "odd") list = list.filter((r) => odd.has(r.filename));
     else if (filter !== "all") list = list.filter((r) => r.status === filter);
     if (sort === "match") list = [...list].sort((a, b) => (a.align?.ncc_after || 0) - (b.align?.ncc_after || 0));
@@ -61,6 +63,9 @@ export default function ReviewView({ config, setConfig, target, setTarget, versi
 
   const all = (records || []).filter((r) => r.status !== "align_failed");
   const count = (s) => all.filter((r) => r.status === s).length;
+  const different = all.filter((r) => r.qc?.different_content).length;
+  const unchecked = config.qc.enable_content_check && all.some((r) => r.status === "kept" && !r.qc?.content_score);
+  const checking = job.running && job.job_type === "recheck";
 
   // Several moves can be under way at once, so each one changes the newest list, not the one it started from
   const latest = useRef([]);
@@ -167,10 +172,15 @@ export default function ReviewView({ config, setConfig, target, setTarget, versi
             label="Show"
             value={filter}
             onChange={(f) => { setFilter(f); setTest(null); }}
-            options={[["all", `All ${all.length}`], ["kept", `Kept ${count("kept")}`], ["quarantined", `Quarantined ${count("quarantined")}`], ["ghost", "Ghosting"], ...(odd.size ? [["odd", `Odd timing ${odd.size}`]] : [])]}
+            options={[["all", `All ${all.length}`], ["kept", `Kept ${count("kept")}`], ["quarantined", `Quarantined ${count("quarantined")}`], ["ghost", "Ghosting"], ...(different ? [["different", `Different picture ${different}`]] : []), ...(odd.size ? [["odd", `Odd timing ${odd.size}`]] : [])]}
           />
         </div>
-        <div className="row">
+        <div className="row wrap">
+          {checking ? (
+            <button className="btn" onClick={onCancel}>Checking {Math.round(job.progress * 100)}%, stop</button>
+          ) : unchecked && (
+            <button className="btn" disabled={job.busy} title="Looks for credits in another font, missing objects and changed poses in every video, and quarantines those frames" onClick={onRecheck}>Find LR/HR differences</button>
+          )}
           {count("quarantined") > 0 && <button className="btn" onClick={restoreAll}>Restore all quarantined</button>}
           <Select aria-label="Sort" style={{ width: "auto" }} value={sort} onChange={setSort} options={[["time", "In time order"], ["match", "Weakest alignment first"], ["ghost", "Strongest ghosting first"]]} />
         </div>
@@ -230,7 +240,7 @@ export default function ReviewView({ config, setConfig, target, setTarget, versi
                 {config.qc.ghost_check_color_consistency && <><dt>Colour blend</dt><dd>{((rec.qc?.color_ghost_share || 0) * 100).toFixed(1)}%</dd></>}
                 {odd.has(rec.filename) && <><dt>Timing</dt><dd style={{ color: "var(--orange-ink)" }}>Differs from nearby frames. Check that LR and HR show the same moment.</dd></>}
                 {rec.rebuilt && <><dt>Note</dt><dd>The list of frames was damaged and rebuilt, so the measurements are gone.</dd></>}
-                {rec.qc?.reasons?.length > 0 && <><dt>Flagged for</dt><dd style={{ color: "var(--orange-ink)" }}>{rec.qc.reasons.join(", ")}</dd></>}
+                {rec.qc?.reasons?.length > 0 && <><dt>Flagged for</dt><dd style={{ color: "var(--orange-ink)" }}>{rec.qc.reasons.map((x) => REASONS[x] || x).join(", ")}</dd></>}
               </dl>
               <p className="dim small" style={{ marginTop: 16 }}>Arrow keys step through frames, Q quarantines or restores, F flickers.</p>
             </section>

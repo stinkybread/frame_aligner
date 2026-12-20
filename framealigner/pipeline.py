@@ -19,12 +19,12 @@ from .aligner import align_pair
 from .color import apply_color_variant
 from .config import PipelineConfig, VideoPairSpec
 from .curation import ExportResult, ExportSource, export_dataset
-from .qc import evaluate_pair_qc
+from .qc import check_same_content, evaluate_pair_qc
 from .sampler import match_lr_in_hr_window, stream_matched_pairs
 from .sync import SyncSolution, analyze_sync
-from .utils import encode_jpeg_bytes, imread_bgr, imwrite_image
+from .utils import JobCancelled, encode_jpeg_bytes, imread_bgr, imwrite_image
 from .video import SlidingVideoReader, VideoInfo, build_transform, grab_frame_at, probe_video
-from .workspace import ProjectWorkspace, norm_path_key
+from .workspace import ProjectWorkspace, count_records, norm_path_key
 
 
 # ============================================================================
@@ -193,6 +193,58 @@ def _process_frame(ws: ProjectWorkspace, pair: VideoPairSpec, cfg: PipelineConfi
     rec["status"] = "quarantined" if qc_res.quarantine else "kept"
     rec["qc"] = qc_res.to_dict()
     return rec
+
+
+def recheck_pair(
+    ws: ProjectWorkspace,
+    pair: VideoPairSpec,
+    cancel_check: Optional[Callable[[], bool]] = None,
+    progress_cb: Optional[Callable[[float], None]] = None,
+) -> dict:
+    """
+    Look for different content in kept frames that were aligned before that check existed.
+    A frame is only ever checked once, so one you restore by hand stays.
+    """
+    todo = [n for n, r in ws.kept_records(pair.name).items() if not (r.get("qc") or {}).get("content_score")]
+    folder, found = ws.aligned_dir(pair.name), {}
+
+    def save() -> None:
+        """Note what was measured, and set aside the frames that differ."""
+        if not found:
+            return
+        done = dict(found)
+        found.clear()
+
+        def note(recs):
+            for r in recs:
+                if r.get("filename") in done:
+                    differs, score = done[r["filename"]]
+                    qc = dict(r.get("qc") or {})
+                    qc.update(content_score=score, different_content=differs)
+                    if differs:
+                        qc.update(passed=False, quarantine=True, reasons=[*qc.get("reasons", []), "different_content"])
+                    r["qc"] = qc
+        ws.update_records(pair.name, note)
+        ws.set_quarantined(pair.name, [n for n, (differs, _) in done.items() if differs], True)
+
+    checked = flagged = 0
+    try:
+        for i, name in enumerate(todo):
+            if cancel_check and cancel_check():
+                raise JobCancelled()
+            if progress_cb:
+                progress_cb(i / len(todo))
+            lr, hr = imread_bgr(folder / "LR" / name), imread_bgr(folder / "HR" / name)
+            if lr is None or hr is None:
+                continue  # moved or set aside meanwhile
+            found[name] = check_same_content(lr, hr)
+            checked += 1
+            flagged += found[name][0]
+            if len(found) >= 50:
+                save()
+    finally:
+        save()
+    return {"pair_id": pair.id, "pair_name": pair.name, "checked": checked, "flagged": flagged, "records": count_records(ws.load_records(pair.name))}
 
 
 def wanted_variants(cfg: PipelineConfig) -> List[str]:

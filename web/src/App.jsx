@@ -162,6 +162,10 @@ export default function App() {
     if (type === "export" && result) setLastExport(result);
     else if (result?.export) setLastExport(result.export);
 
+    if (type === "recheck" && !cancelled && !failed.length) {
+      const sum = (k) => result.pairs.reduce((n, p) => n + p[k], 0);
+      return notify(`Checked ${plural(sum("checked"), "frame")}. ${sum("flagged") ? `${plural(sum("flagged"), "frame")} ${sum("flagged") === 1 ? "differs between LR and HR and is" : "differ between LR and HR and are"} now quarantined.` : "All of them match."}`);
+    }
     if (cancelled) return notify(type === "export" ? "Stopped. The unfinished export was removed." : "Stopped.");
     if (failed.length) return notify(`${plural(failed.length, "video")} failed and ${failed.length === 1 ? "was" : "were"} skipped: ${names}`, { error: true });
     if (type === "sync") return notify(`Synced ${plural(result.synced.length, "video")}.`);
@@ -357,7 +361,7 @@ export default function App() {
             onOpenFrame={(pairName, filename) => { setTarget({ pairName, filename }); go("review"); }}
           />
         ) : view === "review" ? (
-          <ReviewView {...shared} target={target} setTarget={setTarget} onCounts={onCounts} />
+          <ReviewView {...shared} target={target} setTarget={setTarget} onCounts={onCounts} onRecheck={() => start("/api/jobs/recheck", { pair_ids: null })} onCancel={cancel} />
         ) : (
           <ExportView {...shared} lastExport={lastExport} onExport={(dir) => start("/api/jobs/export", { export_dir: dir })} />
         )}

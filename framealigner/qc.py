@@ -40,6 +40,8 @@ class QCResult:
     foreign_pct: float = 0.0
     color_ghost_share: float = 0.0
     misaligned_pct: float = 0.0
+    different_content: bool = False  # the two releases don't show the same thing
+    content_score: Optional[dict] = None  # None = not checked
     artifact_flags: List[str] = field(default_factory=list)
     reasons: List[str] = field(default_factory=list)
 
@@ -56,6 +58,8 @@ class QCResult:
             "foreign_pct": round(self.foreign_pct, 2),
             "color_ghost_share": round(self.color_ghost_share, 4),
             "misaligned_pct": round(self.misaligned_pct, 2),
+            "different_content": self.different_content,
+            "content_score": self.content_score,
             "artifact_flags": self.artifact_flags,
             "reasons": self.reasons,
         }
@@ -112,6 +116,99 @@ def check_alignment_artifacts(
                 break
 
     return flags
+
+
+# ============================================================================
+# DIFFERENT CONTENT: SAME SHOT, BUT NOT THE SAME PICTURE
+# ============================================================================
+
+def check_same_content(lr_img: np.ndarray, hr_img: np.ndarray) -> Tuple[bool, dict]:
+    """
+    Find parts of an aligned pair that differ between the two releases: credits set in another
+    font, a title card shot again with a character lying differently, something missing from one.
+
+    The picture as a whole still matches in these, so whole-frame scores don't notice. Returns
+    (differs, measurements). Limits were set on 559 real LaserDisc and Blu-ray pairs.
+    """
+    h, w = lr_img.shape[:2]
+    if h > 620:  # the limits below are in pixels of an SD picture
+        w, h = round(w * 540 / h), 540
+        lr_img = cv2.resize(lr_img, (w, h), interpolation=cv2.INTER_AREA)
+    lr = cv2.cvtColor(lr_img, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    hr = cv2.cvtColor(cv2.resize(hr_img, (w, h), interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2GRAY).astype(np.float32)
+    far_off, moved = _local_disagreement(cv2.GaussianBlur(lr, (0, 0), 1.3), cv2.GaussianBlur(hr, (0, 0), 1.3))
+    only_lr, only_hr, density = _one_sided_edges(cv2.GaussianBlur(lr, (0, 0), 1.0), cv2.GaussianBlur(hr, (0, 0), 1.0))
+
+    edges = only_lr + only_hr
+    differs = (
+        moved >= 3                                       # something sits elsewhere
+        or (min(only_lr, only_hr) >= 75 and edges >= 400)  # strong lines on both sides that the other lacks
+        or density >= 30.0                               # something only one of them has
+        or (far_off >= 40 and edges >= 200)              # a large area disagrees, with lines to show for it
+    )
+    return bool(differs), {"moved": moved, "far_off": far_off, "only_lr": only_lr, "only_hr": only_hr, "density": round(density, 1)}
+
+
+def _local_disagreement(lr: np.ndarray, hr: np.ndarray, size: int = 48, step: int = 16, near: int = 2, far: int = 14) -> Tuple[int, int]:
+    """
+    Compare small windows, allowing `near` pixels of slack. Returns the size, in windows, of the
+    largest patch that doesn't agree, and of the largest patch that agrees a few pixels further away.
+    """
+    h, w = lr.shape
+    if h < size + 16 + step or w < size + 16 + step:
+        return 0, 0
+    box = lambda x: cv2.boxFilter(x, cv2.CV_32F, (size, size), borderType=cv2.BORDER_REPLICATE)  # noqa: E731
+    mean_l = box(lr)
+    var_l = box(lr * lr) - mean_l ** 2
+    best = np.full(lr.shape, -1.0, np.float32)
+    for dy in range(-near, near + 1):
+        for dx in range(-near, near + 1):
+            s = cv2.warpAffine(hr, np.float32([[1, 0, dx], [0, 1, dy]]), (w, h), borderMode=cv2.BORDER_REPLICATE)
+            mean_s = box(s)
+            var_s = box(s * s) - mean_s ** 2
+            if dx == dy == 0:
+                detailed = (var_l > 81.0) & (var_s > 81.0)  # nothing to compare on flat colour
+            best = np.maximum(best, (box(lr * s) - mean_l * mean_s) / np.sqrt(np.maximum(var_l * var_s, 1.0)))
+
+    ys, xs = np.arange(8, h - size - 8, step), np.arange(8, w - size - 8, step)
+    centres = np.ix_(ys + size // 2, xs + size // 2)
+    off = detailed[centres] & (best[centres] < 0.6)
+    moved = np.zeros_like(off)
+    pad = cv2.copyMakeBorder(hr, far, far, far, far, cv2.BORDER_REPLICATE)
+    for i, j in zip(*np.nonzero(off)):
+        y, x = ys[i], xs[j]
+        here = best[y + size // 2, x + size // 2]
+        found = cv2.matchTemplate(pad[y:y + size + 2 * far, x:x + size + 2 * far], lr[y:y + size, x:x + size], cv2.TM_CCOEFF_NORMED).max()
+        moved[i, j] = found > 0.75 and found - here > 0.25
+
+    def largest(mask):
+        n, _, st, _ = cv2.connectedComponentsWithStats(mask.astype(np.uint8), connectivity=8)
+        return int(st[1:, cv2.CC_STAT_AREA].max()) if n > 1 else 0
+    return largest(off), largest(moved)
+
+
+def _one_sided_edges(lr: np.ndarray, hr: np.ndarray) -> Tuple[int, int, float]:
+    """
+    Strong edges in one picture with nothing near them in the other: (only in LR, only in HR,
+    densest spot in percent). Ghosts and noise are far weaker than this and don't count.
+    """
+    lr = (lr - lr.mean()) * (float(hr.std()) / max(float(lr.std()), 1.0)) + hr.mean()
+    grad = lambda y: cv2.magnitude(cv2.Sobel(y, cv2.CV_32F, 1, 0), cv2.Sobel(y, cv2.CV_32F, 0, 1)) / 4.0  # noqa: E731
+    gl, gh = grad(lr), grad(hr)
+    strong = 0.6 * max(12.0, float(np.percentile(gh, 97)))
+    reach = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
+    counts, density = [], 0.0
+    for a, b in ((gl, gh), (gh, gl)):
+        m = ((a > strong) & (cv2.dilate(b, reach) < 0.3 * a)).astype(np.uint8)
+        m[:8] = m[-8:] = 0
+        m[:, :8] = m[:, -8:] = 0
+        n, lab, st, _ = cv2.connectedComponentsWithStats(m, connectivity=8)
+        keep = np.zeros(n, bool)
+        keep[1:] = st[1:, cv2.CC_STAT_AREA] >= 6
+        alone = keep[lab]
+        counts.append(int(alone.sum()))
+        density = max(density, 100.0 * float(cv2.boxFilter(alone.astype(np.float32), -1, (48, 48)).max()))
+    return counts[0], counts[1], density
 
 
 # ============================================================================
@@ -317,7 +414,15 @@ def evaluate_pair_qc(
             res.severity = "artifact"
             res.reasons.extend(res.artifact_flags)
 
-    # 2. Unified ghost / blend detection
+    # 2. Do both releases show the same picture here?
+    if cfg.enable_content_check:
+        res.different_content, res.content_score = check_same_content(lr_img, hr_img)
+        if res.different_content:
+            res.passed = False
+            res.quarantine = True
+            res.reasons.append("different_content")
+
+    # 3. Unified ghost / blend detection
     if cfg.enable_ghost_check:
         lr_y, hr_y = _prep_ghost_luma(lr_img, hr_img, cfg.ghost_blur_sigma)
         hk = _fit_hr_to_lr_kernel(lr_y, hr_y, r=1)

@@ -30,6 +30,7 @@ from framealigner.curation import free_export_dir
 from framealigner.pipeline import (
     export_project,
     get_sync_preview_bundle,
+    recheck_pair,
     render_aligned_view,
     render_sync_preview,
     run_align_for_pair,
@@ -577,6 +578,31 @@ def start_export_job(req: ExportRequest):
         return _export(ws, cfg, ready, export_root, emit, is_cancelled)
 
     return _start_job("export", cfg, _task)
+
+
+@app.post("/api/jobs/recheck")
+def start_recheck_job(req: ProjectActionRequest):
+    """Run the different-content check on frames that are already aligned."""
+    cfg = req.config
+    ws, targets = _prepare(cfg, req.pair_ids)
+
+    def _task(emit, is_cancelled):
+        done, failed = [], []
+        for i, pair in enumerate(targets):
+            def _pcb(frac: float, i=i, name=pair.name):
+                emit({"type": "progress", "stage": "recheck", "message": f"Checking {name}", "progress": round((i + frac) / len(targets), 3)})
+            _pcb(0.0)
+            try:
+                done.append(recheck_pair(ws, pair, cancel_check=is_cancelled, progress_cb=_pcb))
+                emit({"type": "log", "message": f"{pair.name}: checked {done[-1]['checked']} frames, set aside {done[-1]['flagged']}"})
+            except JobCancelled:
+                return {"pairs": done, "failed": failed, "stopped": True}
+            except Exception as exc:
+                failed.append({"pair_id": pair.id, "name": pair.name, "step": "recheck", "error": str(exc) or type(exc).__name__})
+                emit({"type": "log", "level": "error", "message": f"Could not check {pair.name}, skipping it: {failed[-1]['error']}"})
+        return {"pairs": done, "failed": failed, "stopped": False}
+
+    return _start_job("recheck", cfg, _task, count=len(targets))
 
 
 @app.post("/api/jobs/cancel")

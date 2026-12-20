@@ -5,6 +5,7 @@ The code as it was at each point is in git: run `git log` in this folder.
 
 | When | What changed | Details |
 |---|---|---|
+| 20 Dec 2026 | **Pairs that show different things are set aside.** Credits in another font, changed title cards, missing objects. | [07 Different picture check](docs/changes/07-different-picture-check.md) |
 | 20 Dec 2026 | **The Queue page.** New page order, an animated frame, elevator music, and nothing tied to one computer. | [06 Queue, music and animation](docs/changes/06-queue-music-animation.md) |
 | 20 Dec 2026 | **Everything from the code review is fixed.** Validation frames no longer leak into training, runs never mix, sync handles difficult episodes better, 4K fits in memory, and only this app's own page can control it. | [05 Review fixes](docs/changes/05-review-fixes.md) |
 | 20 Dec 2026 | **Warped frames fixed.** HR frames are no longer bent, and no longer sit half a pixel off. | [04 Warped frames](docs/changes/04-warped-frames.md) |
