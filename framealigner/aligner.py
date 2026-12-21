@@ -315,6 +315,22 @@ def _get_raft_model():
         return model, device, _RAFT_CACHE["transforms"]
 
 
+def unload_raft_model() -> None:
+    """Release cached RAFT weights from GPU VRAM (e.g. before running a local VLM AI check)."""
+    with _RAFT_LOCK:
+        had_model = bool(_RAFT_CACHE)
+        _RAFT_CACHE.clear()
+    if had_model:
+        try:
+            import gc
+            import torch
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        except Exception:
+            pass
+
+
 def _normalize_luma_pair_u8(src_bgr: np.ndarray, dst_bgr: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
     """Match luma mean/std of src to dst so optical flow isn't confused by grade shifts."""
     s = _to_luma_f32(src_bgr)

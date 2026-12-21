@@ -23,7 +23,7 @@ from framealigner.workspace import ProjectWorkspace, norm_path_key
 from . import messengers, notify
 
 QUEUE_FILE = Path.home() / ".framealigner_queue.json"
-KINDS = {"pipeline": "Full pipeline", "align": "Align only", "export": "Export"}
+KINDS = {"pipeline": "Full pipeline", "align": "Align only", "export": "Export", "ai_check": "AI visual check"}
 KEEP_FINISHED = 12          # finished jobs still listed
 RATE_WEIGHT = 0.5           # how much the newest run counts when learning speeds
 EARLY = (0.03, 60.0)        # progress and seconds before progress alone is trusted for time left
@@ -35,7 +35,7 @@ def _plural(n: int, word: str) -> str:
 
 def outcome(result, error: Optional[str]) -> dict:
     """The few numbers worth showing for a finished job."""
-    out = {"kept": None, "videos": 0, "failed": [], "exported": None, "tiles": None, "error": error}
+    out = {"kept": None, "videos": 0, "failed": [], "exported": None, "tiles": None, "ai_checked": None, "ai_flagged": None, "error": error}
     if not isinstance(result, dict):
         return out
     pairs = result.get("pairs") or []
@@ -47,6 +47,9 @@ def outcome(result, error: Optional[str]) -> dict:
     if exp:
         out["exported"] = exp.get("kept_after_ranking")
         out["tiles"] = exp.get("tiles_created")
+    if "checked" in result and "pass_rate" in result:
+        out["ai_checked"] = result.get("checked")
+        out["ai_flagged"] = result.get("flagged")
     return out
 
 
@@ -60,6 +63,8 @@ def describe(item: dict) -> str:
         bits.append(f"{_plural(o['kept'], 'frame')} kept from {_plural(o['videos'], 'video')}")
     if o.get("exported") is not None:
         bits.append(f"{_plural(o['exported'], 'pair')} exported" + (f" as {_plural(o['tiles'], 'tile')}" if o.get("tiles") else ""))
+    if o.get("ai_checked") is not None:
+        bits.append(f"{_plural(o['ai_checked'], 'pair')} checked by AI, {_plural(o.get('ai_flagged') or 0, 'pair')} flagged")
     if o.get("failed"):
         bits.append(f"{_plural(len(o['failed']), 'video')} failed: {', '.join(o['failed'][:4])}" + (" and more" if len(o["failed"]) > 4 else ""))
     took = item.get("active_sec")
@@ -178,7 +183,7 @@ class JobQueue:
                 at = next((k for k, i in enumerate(self.items) if i["state"] == "waiting"), len(self.items))
                 self.items.insert(at, item)
             self.save()
-        if self.measure and kind != "export":
+        if self.measure and kind not in ("export", "ai_check"):
             threading.Thread(target=self._measure, args=(item,), daemon=True).start()
         self.kick(force=force)
         self.publish()
@@ -370,7 +375,7 @@ class JobQueue:
         took = item.get("active_sec") or 0
         if took <= 0:
             return
-        if item["kind"] == "export":
+        if item["kind"] in ("export", "ai_check"):
             new = took
         elif item.get("minutes"):
             new = took / item["minutes"]
@@ -383,7 +388,7 @@ class JobQueue:
         rate = self.rates.get(item["kind"])
         if rate is None:
             return None
-        if item["kind"] == "export":
+        if item["kind"] in ("export", "ai_check"):
             return rate
         return item["minutes"] * rate if item.get("minutes") else None
 

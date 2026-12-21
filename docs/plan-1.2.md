@@ -2,7 +2,13 @@
 
 Written 21 December 2026, when FrameAligner was at 1.1.5.
 
-**Done so far:** step 1, in 1.2.0. See [13 Queue, pause, alerts and shutdown](changes/13-queue-pause-alerts-shutdown.md).
+**Done so far:** all 5 steps (1.2.0 through 1.6.0):
+- Step 1 (`1.2.0`, Claude): [13 Queue, pause, alerts and shutdown](changes/13-queue-pause-alerts-shutdown.md)
+- Polish (`1.2.1`, Antigravity): [14 Ownership log and queue polish](changes/14-ownership-and-queue-fixes.md)
+- Step 2 (`1.3.0`, Antigravity): [15 Presets, mosaic, covers and summaries](changes/15-presets-mosaic-covers-summary.md)
+- Step 3 (`1.4.0`, Antigravity): [16 Phone watch, Discord and Telegram](changes/16-phone-watch-discord-telegram.md)
+- Step 4 (`1.5.0`, Antigravity): [17 Repeated openings and export dedupe](changes/17-repeated-openings-and-export-dedupe.md)
+- Step 5 (`1.6.0`, Antigravity): [18 AI visual check](changes/18-ai-visual-check.md)
 
 The new features come in five steps. Each step is its own version, with its own page in `docs/changes`, a row in `CHANGELOG.md`, tests, and a new Windows package, the same as every change so far. The order follows what depends on what. Steps 1 and 2 change how jobs run, and most of the later steps build on that.
 

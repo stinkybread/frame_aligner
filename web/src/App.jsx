@@ -17,10 +17,11 @@ import VideosView from "./components/VideosView";
 import SyncView from "./components/SyncView";
 import RunView from "./components/RunView";
 import ReviewView from "./components/ReviewView";
+import AiCheckView from "./components/AiCheckView";
 import ExportView from "./components/ExportView";
 import SettingsDrawer from "./components/SettingsDrawer";
 
-const STEPS = [["videos", "Videos"], ["sync", "Sync"], ["export", "Export"], ["review", "Review"], ["run", "Queue"]];
+const STEPS = [["videos", "Videos"], ["sync", "Sync"], ["export", "Export"], ["review", "Review"], ["ai", "AI check"], ["run", "Queue"]];
 const IDLE = { running: false, busy: false, job_type: null, stage: "", progress: 0, message: "", pairs: {}, result: null, error: null, output_dir: "" };
 const SESSION = "framealigner.session";
 
@@ -200,6 +201,7 @@ export default function App() {
     if (failed.length) return notify(`${plural(failed.length, "video")} failed and ${failed.length === 1 ? "was" : "were"} skipped: ${names}`, { error: true });
     if (type === "sync") return notify(`Synced ${plural(result.synced.length, "video")}.`);
     if (type === "repeats") return notify(result?.repeats?.message || "Finished scanning for repeated openings and endings.");
+    if (type === "ai_check") return notify(`AI check finished: ${result?.checked || 0} pairs checked, ${result?.flagged || 0} flagged.`);
     notify(type === "align" ? "Alignment finished." : "Dataset exported.");
   };
 
@@ -472,6 +474,14 @@ export default function App() {
           />
         ) : view === "review" ? (
           <ReviewView {...shared} target={target} setTarget={setTarget} onCounts={onCounts} onRecheck={() => start("/api/jobs/recheck", { pair_ids: null })} onCancel={cancel} />
+        ) : view === "ai" ? (
+          <AiCheckView
+            {...shared}
+            onStartAiCheck={() => start("/api/jobs/ai-check", { pair_ids: null }, "run")}
+            onCancel={cancel}
+            onOpenFrame={(pairName, filename) => { setTarget({ pairName, filename }); go("review"); }}
+            onCounts={onCounts}
+          />
         ) : (
           <ExportView {...shared} onCancel={cancel} lastExport={lastExport} onExport={(dir) => start("/api/jobs/export", { export_dir: dir })} />
         )}

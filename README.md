@@ -22,7 +22,9 @@ It finds where the two videos match in time, lines up every frame to a fraction 
 
 **4. Export.** The best frames are ranked, cut into tiles, and written with a validation set and a manifest.
 
-**One queue for everything.** Line up jobs from several projects and walk away. Pause and resume, see when it'll all be done, get a chime and a Windows notification at the end, and have the PC shut down when the queue is finished. If FrameAligner closes partway through, it carries on from the last saved frame.
+**One queue for everything.** Line up jobs from several projects and walk away. Pause and resume, see when it'll all be done, watch newly kept frames fade into a live 48-tile mosaic, get a chime, Windows notification, Discord/Telegram run summary card (`summary.png`), or check progress from your phone on the same Wi-Fi, and have the PC shut down when the queue is finished. If FrameAligner closes partway through, it carries on from the last saved frame.
+
+**Presets, repeated OP/ED skipping & optional AI check.** Save and share custom processing presets, pick project covers for the Home shelf, automatically detect and skip repeated openings and endings across episodes (with visual verification so redrawn OPs stay kept) plus cross-episode export dedupe, and optionally run an advisory local vision-model audit via Ollama or any OpenAI-compatible local server.
 
 ![Export page](docs/images/export.jpg)
 

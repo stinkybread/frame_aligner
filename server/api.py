@@ -27,6 +27,14 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from framealigner import __version__
+from framealigner.aicheck import (
+    load_ai_report,
+    load_ai_settings,
+    resolve_ai_item,
+    run_ai_check_for_project,
+    save_ai_settings,
+    test_ai_connection,
+)
 from framealigner.color import apply_color_variant
 from framealigner.config import ColorConfig, PipelineConfig
 from framealigner.presets import (
@@ -224,6 +232,23 @@ class ToggleRepeatRequest(BaseModel):
     output_dir: str
     band_id: str
     skip: bool
+
+
+class AiSettingsRequest(BaseModel):
+    provider: Optional[Literal["ollama", "openai_compat"]] = None
+    endpoint: Optional[str] = None
+    model: Optional[str] = None
+    sample_fraction: Optional[float] = None
+    min_per_video: Optional[int] = None
+    max_per_video: Optional[int] = None
+    timeout_sec: Optional[int] = None
+
+
+class AiResolveRequest(BaseModel):
+    output_dir: str
+    pair_name: str
+    filename: str
+    action: Literal["quarantine", "dismiss"]
 
 
 # ============================================================================
@@ -778,6 +803,16 @@ def _export_task(ws, cfg, ready, export_root: Path):
     return _task
 
 
+def _ai_check_task(ws, cfg, ready):
+    def _task(emit, is_cancelled):
+        def _pcb(msg: str, frac: float):
+            emit({"type": "progress", "stage": "ai_check", "message": msg, "progress": round(frac, 3)})
+        report = run_ai_check_for_project(ws, ready, progress_cb=_pcb, cancel_check=is_cancelled)
+        emit({"type": "ai_check_ready", "report": report})
+        return report
+    return _task
+
+
 def _ready_to_export(ws, targets) -> list:
     return [p for p in targets if ws.kept_records(p.name)]
 
@@ -798,6 +833,10 @@ def _build_item(item: dict):
     if kind == "align":
         return "align", cfg.project_name, _align_task(ws, cfg, targets, done, resume_id)
     ready = _ready_to_export(ws, targets)
+    if kind == "ai_check":
+        if not ready:
+            raise ValueError("Nothing is aligned in this project yet, so there's nothing for AI check to inspect.")
+        return "ai_check", cfg.project_name, _ai_check_task(ws, cfg, ready)
     if not ready:
         raise ValueError("Nothing is aligned in this project yet, so there's nothing to export.")
     return "export", cfg.project_name, _export_task(ws, cfg, ready, _export_root(ws, item.get("export_dir") or cfg.export_dir))
@@ -830,6 +869,11 @@ def _enqueue(kind: str, cfg: PipelineConfig, pair_ids, export_dir: str = "") -> 
         _export_root(ws, export_dir or cfg.export_dir)  # a bad folder is reported now, not hours later
     if kind == "export" and not _ready_to_export(ws, targets):
         raise HTTPException(status_code=400, detail="No aligned pairs ready to export")
+    if kind == "ai_check":
+        if not _ready_to_export(ws, targets):
+            raise HTTPException(status_code=400, detail="No aligned kept frames ready for AI check")
+        if not load_ai_settings().get("model"):
+            raise HTTPException(status_code=400, detail="Type a vision model name on the AI check page first.")
     item, started = queue.add(str(ws.root), cfg.project_name, kind, pair_ids, export_dir, len(targets))
     waiting = [i["id"] for i in queue.items if i["state"] == "waiting"]
     return {
@@ -852,6 +896,52 @@ def start_full_pipeline_job(req: ProjectActionRequest):
 @app.post("/api/jobs/export")
 def start_export_job(req: ExportRequest):
     return _enqueue("export", req.config, None, req.export_dir)
+
+
+@app.post("/api/jobs/ai-check")
+def start_ai_check_job(req: ProjectActionRequest):
+    """Queue an advisory local VLM visual check over ~5% of kept pairs per video."""
+    return _enqueue("ai_check", req.config, req.pair_ids)
+
+
+@app.get("/api/ai/settings")
+def api_get_ai_settings():
+    return load_ai_settings()
+
+
+@app.post("/api/ai/settings")
+def api_save_ai_settings(req: AiSettingsRequest):
+    patch = {k: v for k, v in req.model_dump().items() if v is not None}
+    return save_ai_settings(patch)
+
+
+@app.post("/api/ai/test")
+def api_test_ai(req: Optional[AiSettingsRequest] = None):
+    cur = load_ai_settings()
+    if req:
+        cur.update({k: v for k, v in req.model_dump().items() if v is not None})
+    return test_ai_connection(cur)
+
+
+@app.get("/api/projects/ai-check")
+def api_get_ai_report(output_dir: str = Query(...)):
+    ws, _ = _open(output_dir)
+    return {"report": load_ai_report(ws)}
+
+
+@app.post("/api/projects/ai-check/resolve")
+def api_resolve_ai_item(req: AiResolveRequest):
+    _check_frame_name(req.filename)
+    ws, _ = _open(req.output_dir)
+    try:
+        report = resolve_ai_item(ws, req.pair_name, req.filename, req.action)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    return {"report": report}
 
 
 @app.post("/api/jobs/recheck")
