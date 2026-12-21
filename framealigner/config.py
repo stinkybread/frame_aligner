@@ -69,6 +69,9 @@ class SyncConfig(BaseModel):
     enable_mutual_fov: bool = True
     spatial_samples: int = 12
 
+    # Cross-episode repeated OP/ED skipping
+    skip_repeated_sections: bool = True
+
 
 class SamplingConfig(BaseModel):
     """Single-side LR frame sampling + exact HR local-window frame matching."""
@@ -183,6 +186,11 @@ class CurationConfig(BaseModel):
     tile_max_per_image: int = 4
     tile_local_factor: float = 0.30
     tile_global_percentile: float = 25.0  # 0 = keep all NMS tiles
+
+    # Cross-episode duplicate safety net at export
+    dedupe_across_videos: bool = True
+    cross_video_phash_threshold: int = 4
+    cross_video_min_ncc: float = 0.90
 
     # Validation split
     create_validation_set: bool = True

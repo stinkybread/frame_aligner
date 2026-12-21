@@ -43,6 +43,8 @@ const GROUPS = [
     num("sampling", "match_min_ncc", "Lowest match score", 0.4, 0.95, 0.02),
     num("sampling", "hr_window_sec", "HR search window (± seconds)", 0.5, 10, 0.2),
     num("sync", "bisect_jump_threshold_sec", "Edit jump to detect (seconds)", 0.3, 10, 0.1),
+    tog("sync", "skip_repeated_sections", "Skip repeated openings & endings", "Skips detected OP/ED bands in later episodes so they are processed once"),
+    tog("curation", "dedupe_across_videos", "Remove cross-episode repeats at export", "Safety net for recaps and stock footage across videos; keeps the sharpest copy"),
     num("sampling", "live_blend_gain_threshold", "Blend gate cutoff", 1.05, 2.5, 0.05),
   ]],
   ["Alignment and ghost checks", [

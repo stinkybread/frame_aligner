@@ -46,6 +46,7 @@ export default function App() {
   const [saves, setSaves] = useState(0); // goes up with each save, so previews know to refresh
   const [online, setOnline] = useState(true);
   const [syncMap, setSyncMap] = useState({});
+  const [repeats, setRepeats] = useState({ groups: [], bands_by_pair: {} });
   const [summary, setSummary] = useState({});
   const [selectedId, setSelectedId] = useState("");
   const [target, setTarget] = useState({ pairName: "", filename: "" });
@@ -110,6 +111,7 @@ export default function App() {
     skipSave.current = true;
     setConfig(data.config);
     setSyncMap(data.sync || {});
+    setRepeats(data.repeats || { groups: [], bands_by_pair: {} });
     setSummary(data.records_summary || {});
     setSelectedId(data.config.pairs[0]?.id || "");
     setTarget({ pairName: "", filename: "" });
@@ -197,6 +199,7 @@ export default function App() {
     if (cancelled) return notify(type === "export" ? "Stopped. The unfinished export was removed." : "Stopped.");
     if (failed.length) return notify(`${plural(failed.length, "video")} failed and ${failed.length === 1 ? "was" : "were"} skipped: ${names}`, { error: true });
     if (type === "sync") return notify(`Synced ${plural(result.synced.length, "video")}.`);
+    if (type === "repeats") return notify(result?.repeats?.message || "Finished scanning for repeated openings and endings.");
     notify(type === "align" ? "Alignment finished." : "Dataset exported.");
   };
 
@@ -246,6 +249,9 @@ export default function App() {
           break;
         case "sync_ready":
           if (here()) setSyncMap((prev) => ({ ...prev, [msg.pair_id]: msg.data }));
+          break;
+        case "repeats_ready":
+          if (here() && msg.repeats) setRepeats(msg.repeats);
           break;
         case "log":
           log(msg);
@@ -438,7 +444,18 @@ export default function App() {
             onOpenSettings={() => setSettingsOpen(true)}
           />
         ) : view === "sync" ? (
-          <SyncView {...shared} onCancel={cancel} syncMap={syncMap} saves={saves} selectedId={selectedId} setSelectedId={setSelectedId} onSync={sync} />
+          <SyncView
+            {...shared}
+            onCancel={cancel}
+            syncMap={syncMap}
+            repeats={repeats}
+            onRepeatsChanged={setRepeats}
+            onDetectRepeats={() => start("/api/jobs/detect-repeats", { pair_ids: null })}
+            saves={saves}
+            selectedId={selectedId}
+            setSelectedId={setSelectedId}
+            onSync={sync}
+          />
         ) : view === "run" ? (
           <RunView
             {...shared}

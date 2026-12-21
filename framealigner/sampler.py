@@ -56,6 +56,7 @@ class SamplingStats:
     lr_candidates: int = 0
     dropped_low_info: int = 0
     dropped_duplicate: int = 0
+    dropped_repeat_band: int = 0
     matched: int = 0
     unmatched: int = 0
     live_blend_rejected: int = 0
@@ -66,6 +67,7 @@ class SamplingStats:
             "lr_candidates": self.lr_candidates,
             "dropped_low_info": self.dropped_low_info,
             "dropped_duplicate": self.dropped_duplicate,
+            "dropped_repeat_band": self.dropped_repeat_band,
             "matched": self.matched,
             "unmatched": self.unmatched,
             "live_blend_rejected": self.live_blend_rejected,
@@ -386,6 +388,7 @@ def stream_matched_pairs(
     progress_cb: Optional[Callable[[float, SamplingStats], None]] = None,
     take_first: bool = True,
     initial_hashes: Optional[List[int]] = None,
+    skip_ranges: Optional[List[Tuple[float, float]]] = None,
 ) -> Iterator[Tuple[MatchedFramePair, SamplingStats]]:
     """
     Stream exact matched (LR, HR) BGR pairs in a single forward pass over LR,
@@ -441,6 +444,11 @@ def stream_matched_pairs(
                     continue
                 if ft > le + 0.02:
                     return
+
+                if skip_ranges and any(s <= ft <= e for s, e in skip_ranges):
+                    stats.dropped_repeat_band += 1
+                    prev_scene_small = None
+                    continue
 
                 stats.lr_scanned += 1
                 lr_y = lr_transform.apply(extract_luma_plane(f))

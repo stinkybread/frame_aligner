@@ -313,6 +313,7 @@ class ExportResult:
     val_pairs: int = 0
     tiles_created: int = 0
     skipped: int = 0                 # unreadable, or HR not an exact multiple of LR
+    cross_video_dupes_removed: int = 0
     variants: List[str] = field(default_factory=list)
     manifest_path: str = ""
     top_frame: Optional[dict] = None
@@ -440,6 +441,74 @@ def export_dataset(
         raise
 
 
+def _small_norm_luma(img_bgr: np.ndarray) -> Optional[np.ndarray]:
+    g = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY)
+    small = cv2.resize(g, (64, 36), interpolation=cv2.INTER_AREA).astype(np.float32)
+    s = float(small.std())
+    if s < 3.0:
+        return None
+    return (small - float(small.mean())) / s
+
+
+def _hr_sharpness(path: Path) -> float:
+    im = imread_bgr(path)
+    if im is None:
+        return 0.0
+    g = cv2.cvtColor(im, cv2.COLOR_BGR2GRAY)
+    if g.shape[1] > 512:
+        sc = 512.0 / g.shape[1]
+        g = cv2.resize(g, (512, max(1, int(round(g.shape[0] * sc)))), interpolation=cv2.INTER_AREA)
+    return float(np.mean(np.abs(cv2.Laplacian(g, cv2.CV_32F))))
+
+
+def _dedupe_across_videos(items: List[dict], phash_thr: int, min_ncc: float, step) -> tuple[List[dict], int]:
+    """
+    Drop frames that look the same across DIFFERENT videos (recaps, flashbacks, repeated OPs/EDs),
+    keeping only the sharpest copy of each repeated scene.
+    Confirms pHash hits with a quick 64x36 normalized luma NCC check so dark shots never collide.
+    """
+    if phash_thr < 0 or len({it["pair_name"] for it in items}) < 2:
+        return items, 0
+    kept: List[dict] = []
+    # Track [pair_name, phash, small_luma, sharpness] per surviving entry
+    kept_sigs: List[list] = []
+    removed = 0
+    for i, it in enumerate(items):
+        if i % 16 == 0:
+            step("Checking for duplicates across episodes", 0.28 + 0.03 * i / max(1, len(items)))
+        im = imread_bgr(it["lr_path"])
+        if im is None:
+            kept.append(it)
+            kept_sigs.append([it["pair_name"], np.uint64(0), None, -1.0])
+            continue
+        ph = compute_phash(im)
+        nl = _small_norm_luma(im)
+        dup_idx = -1
+        for ki, (k_pair, k_ph, k_nl, _) in enumerate(kept_sigs):
+            if k_pair == it["pair_name"]:
+                continue
+            if hamming_distance(ph, k_ph) <= phash_thr:
+                if nl is None or k_nl is None:
+                    dup_idx = ki
+                    break
+                if float(np.mean(nl * k_nl)) >= min_ncc:
+                    dup_idx = ki
+                    break
+        if dup_idx >= 0:
+            # Keep whichever copy is sharper
+            if kept_sigs[dup_idx][3] < 0:
+                kept_sigs[dup_idx][3] = _hr_sharpness(kept[dup_idx]["hr_path"])
+            cur_sharp = _hr_sharpness(it["hr_path"])
+            if cur_sharp > kept_sigs[dup_idx][3]:
+                kept[dup_idx] = it
+                kept_sigs[dup_idx] = [it["pair_name"], ph, nl, cur_sharp]
+            removed += 1
+        else:
+            kept.append(it)
+            kept_sigs.append([it["pair_name"], ph, nl, -1.0])
+    return kept, removed
+
+
 def _export(sources, export_dir, cfg, color, progress_cb, cancel_check) -> ExportResult:
     def step(msg: str, frac: float) -> None:
         if cancel_check and cancel_check():
@@ -455,16 +524,23 @@ def _export(sources, export_dir, cfg, color, progress_cb, cancel_check) -> Expor
     if not items:
         raise ValueError("No kept frames to export.")
 
-    # 1. Rank, and keep the best
+    # 1. Score and sort sharpest-first, dedupe across episodes (keeping sharpest), then keep top fraction
     if cfg.enable_quality_ranking and len(items) > 1:
         metrics_list = []
         for i, it in enumerate(items):
-            step("Scoring image sharpness and cleanliness", 0.30 * i / len(items))
+            step("Scoring image sharpness and cleanliness", 0.26 * i / len(items))
             hr_im = imread_bgr(it["hr_path"])
             metrics_list.append(compute_quality_metrics(hr_im) if hr_im is not None else {})
         for it, sc in zip(items, rank_pool_pareto(metrics_list, cfg)):
             it["rank_score"] = float(sc)
         items.sort(key=lambda x: -x["rank_score"])
+
+    if cfg.dedupe_across_videos and len(items) > 1:
+        items, res.cross_video_dupes_removed = _dedupe_across_videos(
+            items, cfg.cross_video_phash_threshold, cfg.cross_video_min_ncc, step,
+        )
+
+    if cfg.enable_quality_ranking and len(items) > 1:
         items = items[:max(1, math.ceil(len(items) * float(np.clip(cfg.keep_fraction, 0.05, 1.0)) - 1e-9))]
     res.kept_after_ranking = len(items)
     if items:

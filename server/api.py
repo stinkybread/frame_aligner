@@ -37,6 +37,7 @@ from framealigner.presets import (
     rename_user_preset,
     save_user_preset,
 )
+from framealigner.repeats import detect_repeated_sections, load_repeats, toggle_repeat_band
 from framealigner.summary import (
     get_or_build_thumb,
     load_run_summaries,
@@ -217,6 +218,12 @@ class RemoteSettingsRequest(BaseModel):
 
 class TelegramDetectRequest(BaseModel):
     token: str
+
+
+class ToggleRepeatRequest(BaseModel):
+    output_dir: str
+    band_id: str
+    skip: bool
 
 
 # ============================================================================
@@ -413,7 +420,7 @@ def _build_project_payload(ws: ProjectWorkspace, cfg: PipelineConfig, notice: st
         recs = ws.load_records(p.name)
         if recs:
             summary[p.name] = count_records(recs)
-    return {"config": cfg.model_dump(), "sync": _sync_map(ws, cfg), "records_summary": summary, "notice": notice}
+    return {"config": cfg.model_dump(), "sync": _sync_map(ws, cfg), "records_summary": summary, "repeats": load_repeats(ws), "notice": notice}
 
 
 @app.get("/api/projects")
@@ -675,6 +682,37 @@ def start_sync_job(req: ProjectActionRequest):
         return {"output_dir": cfg.output_dir, "synced": [p.id for p in synced], "failed": failed, "stopped": stopped}
 
     return _start_job("sync", cfg, _task, count=len(targets))
+
+
+@app.post("/api/jobs/detect-repeats")
+def start_detect_repeats_job(req: ProjectActionRequest):
+    """Find repeated openings/endings across enabled LR episodes using in-process audio + visual matching."""
+    cfg = req.config
+    ws, targets = _prepare(cfg, req.pair_ids)
+
+    def _task(emit, is_cancelled):
+        def _pcb(msg: str, frac: float):
+            emit({"type": "progress", "stage": "repeats", "message": msg, "progress": round(frac, 3)})
+        report = detect_repeated_sections(ws, targets, progress_cb=_pcb, cancel_check=is_cancelled)
+        emit({"type": "repeats_ready", "repeats": report})
+        return {"output_dir": cfg.output_dir, "repeats": report, "stopped": False}
+
+    return _start_job("repeats", cfg, _task, count=len(targets))
+
+
+@app.get("/api/projects/repeats")
+def api_get_repeats(output_dir: str = Query(...)):
+    ws, _ = _open(output_dir)
+    return load_repeats(ws)
+
+
+@app.post("/api/projects/repeats/toggle")
+def api_toggle_repeat(req: ToggleRepeatRequest):
+    ws, _ = _open(req.output_dir)
+    try:
+        return toggle_repeat_band(ws, req.band_id, req.skip)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
 
 
 def _align_task(ws, cfg, targets, done=(), resume_id=None):

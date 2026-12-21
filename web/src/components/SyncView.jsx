@@ -8,7 +8,7 @@ import WipeCompare from "./WipeCompare";
 
 const size = (c) => `${c.right - c.left}×${c.bottom - c.top}`;
 
-export default function SyncView({ config, syncMap, saves, job, selectedId, setSelectedId, onSync, onCancel, onGo }) {
+export default function SyncView({ config, syncMap, repeats, onRepeatsChanged, onDetectRepeats, saves, job, selectedId, setSelectedId, onSync, onCancel, onGo, notify }) {
   const queue = config.pairs.filter((p) => p.enabled);
   const active = config.pairs.find((p) => p.id === selectedId) || queue[0] || config.pairs[0];
   const data = active ? syncMap[active.id] : null;
@@ -68,6 +68,21 @@ export default function SyncView({ config, syncMap, saves, job, selectedId, setS
   const url = (mode) => syncPreviewUrl(config.output_dir, active.id, time, mode, exact, align, `${data?.updated}-${saves}`);
   const jump = (t) => { setScrub(t); setTime(t); };
   const segs = sol?.time_map?.segments || [];
+  const activeBands = (repeats?.bands_by_pair || {})[active.id] || [];
+  const groups = repeats?.groups || [];
+  const detectingRepeats = job.running && job.job_type === "repeats";
+
+  const toggleBand = async (bandId, skip) => {
+    try {
+      const next = await apiJson("/api/projects/repeats/toggle", {
+        method: "POST",
+        body: JSON.stringify({ output_dir: config.output_dir, band_id: bandId, skip }),
+      });
+      onRepeatsChanged?.(next);
+    } catch (e) {
+      notify?.(e.message, { error: true });
+    }
+  };
 
   return (
     <div className="page-in">
@@ -122,11 +137,52 @@ export default function SyncView({ config, syncMap, saves, job, selectedId, setS
             </div>
             {status.error && <div className="notice"><strong>Sync failed.</strong> {status.error}</div>}
             {sol?.ok ? (
-              <SyncTimeline timeMap={sol.time_map} duration={data.lr_info?.duration} selectedTime={time} onSelectTime={jump} />
+              <SyncTimeline timeMap={sol.time_map} duration={data.lr_info?.duration} selectedTime={time} repeatBands={activeBands} onSelectTime={jump} />
             ) : !status.error && (
               <div className="empty">After syncing, the offset between LR and HR is plotted here.</div>
             )}
           </section>
+
+          {queue.length >= 2 && (
+            <section className="card">
+              <div className="card-head">
+                <div>
+                  <h2 className="title">Repeated openings &amp; endings</h2>
+                  <span className="dim small">
+                    {groups.length
+                      ? groups.map((g) => `${g.label}: kept in ${g.kept_in}, skipped in ${g.skipped_count} other${g.skipped_count === 1 ? "" : "s"}`).join(" · ")
+                      : "Find intros and outros shared across episodes so they are processed once instead of every episode."}
+                  </span>
+                </div>
+                {detectingRepeats ? (
+                  <button className="btn stop sm" onClick={onCancel}><Square size={12} fill="currentColor" /> Stop ({Math.round((job.progress || 0) * 100)}%)</button>
+                ) : (
+                  <button className="btn sm" disabled={job.busy} onClick={onDetectRepeats}>
+                    <RefreshCw size={14} /> {groups.length ? "Scan again" : "Find repeated OP/ED"}
+                  </button>
+                )}
+              </div>
+              {activeBands.length > 0 && (
+                <div className="list">
+                  {activeBands.map((b) => (
+                    <div key={b.id} className="item">
+                      <div className="grow">
+                        <div className="item-name">{b.label} <span className="dim small num">({fmtTime(b.start)} – {fmtTime(b.end)})</span></div>
+                        <div className="small dim">
+                          {b.skip ? `Skipped during alignment (kept in ${b.kept_in}).` : "Kept and aligned in this episode."}
+                          {b.visual_match && b.visual_match !== "reference" ? ` Visual match ${b.visual_match}.` : ""}
+                        </div>
+                      </div>
+                      <label className="row small" style={{ gap: 8, cursor: "pointer" }}>
+                        <span>{b.skip ? "Skipped" : "Kept"}</span>
+                        <input type="checkbox" role="switch" className="switch" checked={!b.skip} onChange={(e) => toggleBand(b.id, !e.target.checked)} />
+                      </label>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </section>
+          )}
 
           {sol?.ok && time != null && (
             <section className="card">

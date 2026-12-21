@@ -8,7 +8,7 @@ const KINDS = {
 };
 
 /** HR minus LR offset across the LR timeline. Dots are matched points and can be clicked. */
-export default function SyncTimeline({ timeMap, duration, selectedTime, onSelectTime }) {
+export default function SyncTimeline({ timeMap, duration, selectedTime, repeatBands = [], onSelectTime }) {
   const anchors = timeMap?.anchors || [];
   const segments = timeMap?.segments || [];
   if (!anchors.length) return null;
@@ -40,6 +40,28 @@ export default function SyncTimeline({ timeMap, duration, selectedTime, onSelect
         {Array.from({ length: 7 }, (_, i) => (
           <text key={i} x={x((i / 6) * maxT)} y={H - 6} textAnchor={i === 6 ? "end" : "middle"} fill="var(--ink-2)" fontSize="12" className="num">{fmtTime((i / 6) * maxT)}</text>
         ))}
+        {repeatBands.map((b) => {
+          const x0 = x(Math.max(0, b.start));
+          const x1 = x(Math.min(maxT, b.end));
+          if (x1 <= x0) return null;
+          return (
+            <g key={b.id}>
+              <rect
+                x={x0}
+                y={T}
+                width={x1 - x0}
+                height={plotH}
+                fill={b.skip ? "var(--violet)" : "var(--green)"}
+                opacity={b.skip ? 0.16 : 0.12}
+              >
+                <title>{`${b.label} (${fmtTime(b.start)}–${fmtTime(b.end)}): ${b.skip ? `skipped (kept in ${b.kept_in})` : "kept in this episode"}`}</title>
+              </rect>
+              <text x={(x0 + x1) / 2} y={T + 14} textAnchor="middle" fill={b.skip ? "var(--violet)" : "var(--green-ink)"} fontSize="11" fontWeight="600">
+                {b.label}{b.skip ? " (skip)" : " (kept)"}
+              </text>
+            </g>
+          );
+        })}
         {segments.map((s, i) => (
           <g key={i}>
             {i > 0 && <line x1={x(s.lr_start)} x2={x(s.lr_start)} y1={T} y2={H - B} stroke="var(--orange)" strokeDasharray="3 5" />}

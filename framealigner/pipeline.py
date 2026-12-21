@@ -192,6 +192,13 @@ def run_align_for_pair(
                 "sampling": last_stats,
             })
 
+    skip_ranges = []
+    if cfg.sync.skip_repeated_sections:
+        from .repeats import skip_ranges_for_pair
+        skip_ranges = skip_ranges_for_pair(ws, pair.id)
+        if skip_ranges and emit:
+            emit({"type": "log", "message": f"{pair.name}: skipping {len(skip_ranges)} repeated section(s)"})
+
     archived = None if earlier else ws.archive_frames(pair.name)
     if archived and emit:
         emit({"type": "log", "message": f"{pair.name}: moved the earlier frames to {archived}"})
@@ -203,6 +210,7 @@ def run_align_for_pair(
             cancel_check=cancel_check,
             progress_cb=_samp_progress,
             initial_hashes=initial_hashes or None,
+            skip_ranges=skip_ranges or None,
         ):
             if cancel_check and cancel_check():
                 break

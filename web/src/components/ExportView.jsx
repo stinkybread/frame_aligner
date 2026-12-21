@@ -84,6 +84,7 @@ export default function ExportView({ config, setConfig, summary, job, lastExport
                 <dt>For validation</dt><dd>{lastExport.val_pairs.toLocaleString()}</dd>
                 <dt>Tiles</dt><dd>{lastExport.tiles_created.toLocaleString()}</dd>
                 <dt>Scale</dt><dd>{lastExport.scale}×</dd>
+                {lastExport.cross_video_dupes_removed > 0 && <><dt>Cross-episode dupes</dt><dd>{plural(lastExport.cross_video_dupes_removed, "repeat")} skipped (sharpest kept)</dd></>}
                 {lastExport.skipped > 0 && <><dt>Skipped</dt><dd style={{ color: "var(--orange-ink)" }}>{plural(lastExport.skipped, "frame")} with sizes that don't match</dd></>}
                 <dt>Image sets</dt><dd>{lastExport.variants.join(", ")}</dd>
                 <dt>Folder</dt><dd>{lastExport.export_dir}</dd>

@@ -87,7 +87,7 @@ def test_every_frame_gets_every_image_set_that_is_on(make_project, tmp_path):
 def test_identical_frames_do_not_overwrite_each_other(make_project, tmp_path):
     ws, cfg = make_project(videos=("ep1", "ep2"), frames=3)
     add_frames(ws, "ep2", 3)  # the same pictures as ep1
-    cfg.curation = CurationConfig(naming_scheme="hash", create_validation_set=False, keep_fraction=1.0, enable_tiling=False)
+    cfg.curation = CurationConfig(naming_scheme="hash", create_validation_set=False, keep_fraction=1.0, enable_tiling=False, dedupe_across_videos=False)
     export_project(ws, cfg, cfg.pairs, tmp_path / "out")
     assert len(names(tmp_path / "out" / "LR")) == 6
 
