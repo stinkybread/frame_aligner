@@ -233,71 +233,184 @@ def _fit_box(img: np.ndarray, max_w: int, max_h: int) -> np.ndarray:
     return cv2.resize(img, (nw, nh), interpolation=interp)
 
 
-def _render_summary_png(info: dict, best_lr: Optional[np.ndarray], best_hr: Optional[np.ndarray]) -> np.ndarray:
-    """Render a crisp 1200x680 summary card with stats and an LR vs HR showcase."""
-    W, H = 1200, 680
-    canvas = np.full((H, W, 3), (32, 24, 28), dtype=np.uint8)  # deep neutral-dark BGR
+def _find_ttf(*names: str) -> Optional[str]:
+    roots = [
+        Path(r"C:\Windows\Fonts"),
+        Path("/usr/share/fonts/truetype/dejavu"),
+        Path("/usr/share/fonts/truetype/liberation"),
+        Path("/System/Library/Fonts"),
+    ]
+    for name in names:
+        for root in roots:
+            p = root / name
+            if p.is_file():
+                return str(p)
+    return None
 
-    # Subtle header band
-    cv2.rectangle(canvas, (0, 0), (W, 108), (44, 34, 40), -1)
-    cv2.line(canvas, (0, 108), (W, 108), (85, 68, 78), 1)
 
-    font = cv2.FONT_HERSHEY_SIMPLEX
-    title = str(info.get("project_name") or "FrameAligner")[:48]
-    subtitle = f"{info.get('job_label', 'Run')}  |  {info.get('finished_str', '')}"
-    cv2.putText(canvas, title, (36, 54), font, 1.15, (245, 240, 244), 2, cv2.LINE_AA)
-    cv2.putText(canvas, subtitle, (36, 86), font, 0.56, (186, 174, 182), 1, cv2.LINE_AA)
+def _load_pil_font(size: int, weight: str = "regular"):
+    from PIL import ImageFont
+    if weight == "bold":
+        cands = ("seguisb.ttf", "segoeuib.ttf", "DejaVuSans-Bold.ttf", "arialbd.ttf")
+    elif weight == "light":
+        cands = ("segoeuisl.ttf", "segoeuil.ttf", "segoeui.ttf", "DejaVuSans.ttf", "arial.ttf")
+    else:
+        cands = ("segoeui.ttf", "DejaVuSans.ttf", "arial.ttf")
+    path = _find_ttf(*cands)
+    if path:
+        try:
+            return ImageFont.truetype(path, size)
+        except OSError:
+            pass
+    return ImageFont.load_default()
 
-    # Status pill on top right
+
+def _pil_round_image(img_bgr: np.ndarray, box_w: int, box_h: int, radius: int):
+    """Aspect-fit `img_bgr` into (box_w, box_h) with crisp Lanczos scaling and anti-aliased rounded corners."""
+    from PIL import Image, ImageDraw
+    h, w = img_bgr.shape[:2]
+    sc = min(box_w / float(max(1, w)), box_h / float(max(1, h)))
+    nw, nh = max(1, int(round(w * sc))), max(1, int(round(h * sc)))
+    rgb = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2RGB)
+    pil = Image.fromarray(rgb).resize((nw, nh), Image.Resampling.LANCZOS)
+    # 2x supersampled rounded mask for silky edges
+    mask = Image.new("L", (nw * 2, nh * 2), 0)
+    ImageDraw.Draw(mask).rounded_rectangle((0, 0, nw * 2 - 1, nh * 2 - 1), radius=radius * 2, fill=255)
+    mask = mask.resize((nw, nh), Image.Resampling.LANCZOS)
+    return pil, mask
+
+
+def _render_summary_png_pil(info: dict, best_lr: Optional[np.ndarray], best_hr: Optional[np.ndarray]) -> np.ndarray:
+    """Render a sleek 1600x920 Retina summary card matching FrameAligner's Dusk aesthetic."""
+    from PIL import Image, ImageDraw
+
+    W, H = 1600, 920
+    # Smooth Dusk ambient backdrop with subtle radial glow top-right
+    yy, xx = np.mgrid[0:H, 0:W].astype(np.float32)
+    base = np.zeros((H, W, 3), dtype=np.float32)
+    base[:, :, 0] = 24.0   # R
+    base[:, :, 1] = 21.0   # G
+    base[:, :, 2] = 48.0   # B (#181530)
+    # Soft coral-violet glow top-right
+    d1 = np.sqrt(((xx - W * 0.88) / 560.0) ** 2 + ((yy - H * 0.08) / 360.0) ** 2)
+    g1 = np.clip(1.0 - d1, 0.0, 1.0) ** 2.2
+    base[:, :, 0] += g1 * 92.0
+    base[:, :, 1] += g1 * 34.0
+    base[:, :, 2] += g1 * 62.0
+    # Soft indigo glow bottom-left
+    d2 = np.sqrt(((xx - W * 0.14) / 620.0) ** 2 + ((yy - H * 0.92) / 420.0) ** 2)
+    g2 = np.clip(1.0 - d2, 0.0, 1.0) ** 2.4
+    base[:, :, 0] += g2 * 26.0
+    base[:, :, 1] += g2 * 24.0
+    base[:, :, 2] += g2 * 70.0
+
+    im = Image.fromarray(np.clip(base, 0, 255).astype(np.uint8), mode="RGB").convert("RGBA")
+    draw = ImageDraw.Draw(im)
+
+    f_title = _load_pil_font(48, "light")
+    f_sub = _load_pil_font(20, "regular")
+    f_pill = _load_pil_font(19, "bold")
+    f_lbl = _load_pil_font(14, "bold")
+    f_val = _load_pil_font(34, "bold")
+    f_tag = _load_pil_font(16, "bold")
+    f_foot = _load_pil_font(16, "regular")
+
+    ink = (243, 238, 254, 255)
+    ink2 = (180, 171, 216, 255)
+    surface = (35, 31, 66, 235)
+    border = (68, 61, 114, 255)
+    pad = 48
+
+    # Header
+    title = str(info.get("project_name") or "FrameAligner")[:44]
+    subtitle = f"{info.get('job_label', 'Run')}  ·  {info.get('finished_str', '')}"
+    draw.text((pad, 36), title, font=f_title, fill=ink)
+    draw.text((pad, 100), subtitle, font=f_sub, fill=ink2)
+
+    # Rounded status pill (top right)
     failed_n = len(info.get("failed") or [])
-    pill_text = "DONE" if not failed_n else f"{failed_n} FAILED"
-    pill_bg = (58, 130, 68) if not failed_n else (48, 72, 182)
-    cv2.rectangle(canvas, (W - 210, 32), (W - 36, 76), pill_bg, -1)
-    cv2.putText(canvas, pill_text, (W - 190, 62), font, 0.65, (255, 255, 255), 2, cv2.LINE_AA)
+    pill_text = "Done" if not failed_n else f"{failed_n} failed"
+    pill_bg = (31, 65, 67, 255) if not failed_n else (85, 38, 66, 255)
+    pill_fg = (143, 227, 191, 255) if not failed_n else (255, 170, 184, 255)
+    pill_dot = (92, 199, 154, 255) if not failed_n else (255, 110, 130, 255)
+    tb = draw.textbbox((0, 0), pill_text, font=f_pill)
+    pw = (tb[2] - tb[0]) + 56
+    ph = 44
+    px1 = W - pad
+    px0 = px1 - pw
+    py0 = 48
+    draw.rounded_rectangle((px0, py0, px1, py0 + ph), radius=22, fill=pill_bg, outline=pill_fg[:3] + (64,), width=1)
+    draw.ellipse((px0 + 18, py0 + 17, px0 + 28, py0 + 27), fill=pill_dot)
+    draw.text((px0 + 36, py0 + 9), pill_text, font=f_pill, fill=pill_fg)
 
-    # Stats row (5 boxes)
+    # Stats row (5 sleek rounded cards)
     stats = [
-        ("VIDEOS", f"{info.get('videos_done', 0)}/{info.get('videos_total', 0)}"),
-        ("KEPT", f"{info.get('kept', 0):,}"),
+        ("VIDEOS", f"{info.get('videos_done', 0)} / {info.get('videos_total', 0)}"),
+        ("KEPT FRAMES", f"{info.get('kept', 0):,}"),
         ("QUARANTINED", f"{info.get('quarantined', 0):,}"),
-        ("TILES" if info.get("tiles") else "EXPORTED", f"{info.get('tiles') or info.get('exported') or 0:,}"),
-        ("TIME", _fmt_duration(info.get("elapsed_sec", 0))),
+        ("TILES EXPORTED" if info.get("tiles") else "EXPORTED", f"{info.get('tiles') or info.get('exported') or 0:,}"),
+        ("TIME TAKEN", _fmt_duration(info.get("elapsed_sec", 0))),
     ]
     if info.get("ai_pass_rate") is not None:
-        stats[3] = ("AI PASS", f"{round(info['ai_pass_rate'] * 100)}%")
+        stats[3] = ("AI CHECK PASS", f"{round(info['ai_pass_rate'] * 100)}%")
 
-    bw = (W - 72 - 4 * 14) // 5
+    gap = 18
+    bw = (W - 2 * pad - 4 * gap) // 5
+    sy0, sh = 152, 108
     for idx, (lbl, val) in enumerate(stats):
-        x0 = 36 + idx * (bw + 14)
-        y0 = 128
-        cv2.rectangle(canvas, (x0, y0), (x0 + bw, y0 + 88), (46, 38, 44), -1)
-        cv2.rectangle(canvas, (x0, y0), (x0 + bw, y0 + 88), (74, 62, 70), 1)
-        cv2.putText(canvas, lbl, (x0 + 16, y0 + 28), font, 0.45, (175, 165, 172), 1, cv2.LINE_AA)
-        cv2.putText(canvas, val, (x0 + 16, y0 + 68), font, 0.92, (248, 245, 248), 2, cv2.LINE_AA)
+        x0 = pad + idx * (bw + gap)
+        draw.rounded_rectangle((x0, sy0, x0 + bw, sy0 + sh), radius=20, fill=surface, outline=border, width=1)
+        draw.text((x0 + 22, sy0 + 18), lbl, font=f_lbl, fill=ink2)
+        draw.text((x0 + 22, sy0 + 46), val, font=f_val, fill=ink)
 
-    # Before / After frame area
-    area_y0, area_y1 = 238, 636
-    panel_w = (W - 72 - 16) // 2
-    panel_h = area_y1 - area_y0
+    # Before / After image panels (neutral dark #1a1a1f stage so colour stays true)
+    ay0, ay1 = 284, 846
+    ah = ay1 - ay0
+    aw = (W - 2 * pad - 20) // 2
+    stage_bg = (22, 22, 26, 255)
 
-    for side_idx, (label, img) in enumerate((("LR (Source)", best_lr), ("HR (Aligned Target)", best_hr))):
-        px0 = 36 + side_idx * (panel_w + 16)
-        cv2.rectangle(canvas, (px0, area_y0), (px0 + panel_w, area_y1), (22, 22, 22), -1)
-        cv2.rectangle(canvas, (px0, area_y0), (px0 + panel_w, area_y1), (70, 62, 68), 1)
+    for side_idx, (tag_text, img) in enumerate((("LR · Source", best_lr), ("HR · Aligned Target", best_hr))):
+        x0 = pad + side_idx * (aw + 20)
+        draw.rounded_rectangle((x0, ay0, x0 + aw, ay1), radius=22, fill=stage_bg, outline=border, width=1)
         if img is not None:
-            fitted = _fit_box(img, panel_w - 8, panel_h - 40)
-            fh, fw = fitted.shape[:2]
-            ox = px0 + (panel_w - fw) // 2
-            oy = area_y0 + 34 + (panel_h - 40 - fh) // 2
-            canvas[oy:oy + fh, ox:ox + fw] = fitted
+            pil_im, mask = _pil_round_image(img, aw - 24, ah - 24, radius=14)
+            iw, ih = pil_im.size
+            ox = x0 + (aw - iw) // 2
+            oy = ay0 + (ah - ih) // 2
+            im.paste(pil_im, (ox, oy), mask)
         else:
-            cv2.putText(canvas, "No preview frame", (px0 + 160, area_y0 + panel_h // 2), font, 0.65, (140, 140, 140), 1, cv2.LINE_AA)
-        cv2.putText(canvas, label, (px0 + 14, area_y0 + 24), font, 0.52, (215, 210, 214), 1, cv2.LINE_AA)
+            nb = draw.textbbox((0, 0), "No preview frame", font=f_sub)
+            draw.text((x0 + (aw - (nb[2] - nb[0])) // 2, ay0 + ah // 2 - 12), "No preview frame", font=f_sub, fill=ink2)
 
-    footer = f"FrameAligner  |  Best frame: {info.get('best_frame') or 'n/a'}"
+        # Frosted floating pill label (matches WipeCompare .wipe-tag)
+        tb = draw.textbbox((0, 0), tag_text, font=f_tag)
+        tw = (tb[2] - tb[0]) + 28
+        tx0, ty0 = x0 + 18, ay0 + 18
+        draw.rounded_rectangle((tx0, ty0, tx0 + tw, ty0 + 34), radius=17, fill=(14, 14, 18, 195), outline=(255, 255, 255, 38), width=1)
+        draw.text((tx0 + 14, ty0 + 6), tag_text, font=f_tag, fill=(248, 248, 250, 255))
+
+    # Footer
+    fy = H - 44
+    draw.ellipse((pad, fy + 4, pad + 12, fy + 16), fill=(255, 138, 112, 255))
+    footer = f"FrameAligner  ·  Best frame: {info.get('best_frame') or 'n/a'}"
     if info.get("cross_video_dupes_removed"):
-        footer += f"  |  Cross-episode dupes skipped: {info['cross_video_dupes_removed']}"
-    cv2.putText(canvas, footer[:110], (36, H - 14), font, 0.45, (150, 142, 148), 1, cv2.LINE_AA)
+        footer += f"  ·  Cross-episode dupes skipped: {info['cross_video_dupes_removed']}"
+    draw.text((pad + 22, fy), footer[:115], font=f_foot, fill=ink2)
+
+    return cv2.cvtColor(np.array(im.convert("RGB")), cv2.COLOR_RGB2BGR)
+
+
+def _render_summary_png(info: dict, best_lr: Optional[np.ndarray], best_hr: Optional[np.ndarray]) -> np.ndarray:
+    """Render a crisp Retina summary card (Pillow TrueType preferred, clean OpenCV fallback)."""
+    try:
+        return _render_summary_png_pil(info, best_lr, best_hr)
+    except Exception:
+        pass
+    # Minimal fallback if Pillow is unavailable
+    W, H = 1200, 680
+    canvas = np.full((H, W, 3), (48, 21, 24), dtype=np.uint8)
+    font = cv2.FONT_HERSHEY_DUPLEX
+    cv2.putText(canvas, str(info.get("project_name") or "FrameAligner")[:48], (36, 54), font, 1.1, (254, 238, 243), 2, cv2.LINE_AA)
     return canvas
 
 

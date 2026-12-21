@@ -297,6 +297,13 @@ details[open] > summary svg { transform: rotate(180deg); }
 
 /* Run summary & presets */
 .summary-img { width: 100%; max-width: 960px; height: auto; border-radius: var(--r-md); display: block; border: 1px solid var(--line); }
+.summary-stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(135px, 1fr)); gap: 10px; }
+.summary-stat { background: var(--canvas); border-radius: var(--r-md); padding: 12px 16px; display: flex; flex-direction: column; gap: 4px; }
+.summary-stat strong { font-size: 24px; font-weight: 500; letter-spacing: -0.02em; }
+.summary-pair { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+.summary-frame { position: relative; border: 0; padding: 0; border-radius: var(--r-md); overflow: hidden; background: #2b2b2b; aspect-ratio: 4 / 3; max-height: 360px; width: 100%; cursor: pointer; }
+.summary-frame img { width: 100%; height: 100%; object-fit: contain; display: block; }
+@media (max-width: 720px) { .summary-pair { grid-template-columns: 1fr; } }
 .preset-bar { background: var(--surface); border-radius: var(--r-md); padding: 14px 16px; margin-bottom: 12px; }
 
 /* Remote watch & alerts */

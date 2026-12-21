@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
-import { ChevronDown, FolderOpen, Pause, Play, Square } from "lucide-react";
-import { apiJson, openFolder, plural, summaryImageUrl, thumbUrl } from "../api";
+import { ChevronDown, Download, FolderOpen, Pause, Play, Square } from "lucide-react";
+import { alignedPreviewUrl, apiJson, openFolder, plural, summaryImageUrl, thumbUrl } from "../api";
 import { runMessage, runStatus, totals } from "../status";
 import AlignVisual from "./AlignVisual";
 import { QueueCard, TimeLeft } from "./QueueParts";
@@ -162,30 +162,74 @@ export default function RunView({ config, job, summary, frames, logs, version, q
         </div>
       )}
 
-      {runSummary?.latest && !running && (
-        <section className="card summary-card">
-          <div className="card-head">
-            <div>
-              <h2 className="title">Last run summary</h2>
-              <span className="dim small num">
-                {runSummary.latest.job_label} · {runSummary.latest.finished_str} · {runSummary.latest.videos_done}/{runSummary.latest.videos_total} videos · {plural(runSummary.latest.kept || 0, "frame")} kept
-                {runSummary.latest.quarantined ? `, ${runSummary.latest.quarantined.toLocaleString()} quarantined` : ""}
-                {runSummary.latest.tiles ? `, ${plural(runSummary.latest.tiles, "tile")} exported` : ""}
-              </span>
+      {runSummary?.latest && !running && (() => {
+        const s = runSummary.latest;
+        const [bestPair, bestFile] = (s.best_frame || "").includes("/") ? s.best_frame.split("/", 2) : ["", ""];
+        const sec = Math.max(0, Math.round(s.elapsed_sec || 0));
+        const dur = sec < 60 ? `${sec}s` : sec < 3600 ? `${Math.floor(sec / 60)}m ${sec % 60}s` : `${Math.floor(sec / 3600)}h ${Math.floor((sec % 3600) / 60)}m`;
+        const failedN = (s.failed || []).length;
+        const cards = [
+          ["Videos", `${s.videos_done}/${s.videos_total}`],
+          ["Kept frames", (s.kept || 0).toLocaleString()],
+          ["Quarantined", (s.quarantined || 0).toLocaleString()],
+          [s.ai_pass_rate != null ? "AI check pass" : s.tiles ? "Tiles exported" : "Exported",
+            s.ai_pass_rate != null ? `${Math.round(s.ai_pass_rate * 100)}%` : (s.tiles || s.exported || 0).toLocaleString()],
+          ["Time taken", dur],
+        ];
+        return (
+          <section className="card summary-card stack" style={{ gap: 16 }}>
+            <div className="row between wrap" style={{ gap: 12 }}>
+              <div>
+                <div className="row" style={{ gap: 10 }}>
+                  <h2 className="title">{s.project_name}</h2>
+                  <span className={`tag ${failedN ? "err" : "ok"}`}>{failedN ? `${failedN} failed` : "Done"}</span>
+                </div>
+                <span className="dim small num">{s.job_label} · {s.finished_str}</span>
+              </div>
+              <div className="row wrap" style={{ gap: 8 }}>
+                {runSummary.has_image && (
+                  <a
+                    className="btn sm"
+                    style={{ textDecoration: "none" }}
+                    href={summaryImageUrl(config.output_dir, s.image_file, s.finished_at)}
+                    download={s.image_file || "summary.png"}
+                  >
+                    <Download size={14} /> Save summary.png
+                  </a>
+                )}
+                <button className="btn sm" onClick={() => openFolder(config.output_dir).catch((e) => notify(e.message, { error: true }))}>
+                  <FolderOpen size={14} /> Open folder
+                </button>
+              </div>
             </div>
-            <button className="btn sm" onClick={() => openFolder(config.output_dir).catch((e) => notify(e.message, { error: true }))}>
-              <FolderOpen size={14} /> Open project folder
-            </button>
-          </div>
-          {runSummary.has_image && (
-            <img
-              className="summary-img"
-              src={summaryImageUrl(config.output_dir, runSummary.latest.image_file, runSummary.latest.finished_at)}
-              alt={`Summary for ${runSummary.latest.project_name}`}
-            />
-          )}
-        </section>
-      )}
+
+            <div className="summary-stats">
+              {cards.map(([lbl, val]) => (
+                <div key={lbl} className="summary-stat">
+                  <span className="dim small">{lbl}</span>
+                  <strong className="num">{val}</strong>
+                </div>
+              ))}
+            </div>
+
+            {bestPair && bestFile && (
+              <div className="summary-pair">
+                {[["lr", "LR · Source"], ["hr", "HR · Aligned target"]].map(([side, label]) => (
+                  <button
+                    key={side}
+                    className="summary-frame"
+                    title="Inspect this frame in Review"
+                    onClick={() => onOpenFrame(bestPair, bestFile)}
+                  >
+                    <img src={alignedPreviewUrl(config.output_dir, bestPair, bestFile, side, { width: 800, version: s.finished_at })} alt={label} loading="lazy" />
+                    <span className="wipe-tag" style={{ left: 12 }}>{label}</span>
+                  </button>
+                ))}
+              </div>
+            )}
+          </section>
+        );
+      })()}
 
       {frames.length > 0 && (
         <section className="card">
