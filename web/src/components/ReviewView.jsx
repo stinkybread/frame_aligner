@@ -47,6 +47,7 @@ export default function ReviewView({ config, setConfig, target, setTarget, versi
       .catch((e) => { setRecords([]); notify(e.message, { error: true }); });
   };
   useEffect(() => { setRecords(null); load(); }, [pairName, config.output_dir, version]);
+  useEffect(() => { if (target.filename) setFile(target.filename); }, [target.pairName, target.filename]);
   useEffect(() => {
     if (!config?.output_dir) return;
     apiJson(`/api/projects/ai-check?${new URLSearchParams({ output_dir: config.output_dir })}`)
@@ -68,6 +69,7 @@ export default function ReviewView({ config, setConfig, target, setTarget, versi
     if (filter === "ghost") list = list.filter((r) => (r.qc?.ghost_score || 0) >= 0.12);
     else if (filter === "different") list = list.filter((r) => r.qc?.different_content || r.qc?.misplaced);
     else if (filter === "ai") list = list.filter((r) => aiByFile.get(r.filename)?.flagged);
+    else if (filter === "ai_checked") list = list.filter((r) => aiByFile.has(r.filename));
     else if (filter === "odd") list = list.filter((r) => odd.has(r.filename));
     else if (filter !== "all") list = list.filter((r) => r.status === filter);
     if (sort === "match") list = [...list].sort((a, b) => (a.align?.ncc_after || 0) - (b.align?.ncc_after || 0));
@@ -83,6 +85,7 @@ export default function ReviewView({ config, setConfig, target, setTarget, versi
   const count = (s) => all.filter((r) => r.status === s).length;
   const different = all.filter((r) => r.qc?.different_content || r.qc?.misplaced).length;
   const aiFlaggedHere = all.filter((r) => aiByFile.get(r.filename)?.flagged).length;
+  const aiCheckedHere = all.filter((r) => aiByFile.has(r.filename)).length;
   const aiFlaggedTotal = aiReport?.flagged || 0;
   const unchecked = all.some((r) => r.status === "kept" && (!r.qc?.content_score || r.qc?.misplaced_pct == null));
   const checking = job.running && job.job_type === "recheck";
@@ -110,6 +113,12 @@ export default function ReviewView({ config, setConfig, target, setTarget, versi
       });
       if (shownVideo.current !== video) return;
       apply((r) => (r.filename === rec.filename ? { ...r, status: out ? "quarantined" : "kept" } : r));
+      if (out && aiByFile.get(rec.filename)?.flagged && aiByFile.get(rec.filename)?.resolution !== "quarantined") {
+        apiJson("/api/projects/ai-check/resolve", {
+          method: "POST",
+          body: JSON.stringify({ output_dir: config.output_dir, pair_name: pairName, filename: rec.filename, action: "quarantine" }),
+        }).then((d) => setAiReport(d.report)).catch(() => {});
+      }
       if ((filter === "kept" || filter === "quarantined") && neighbour) setFile(neighbour.filename);
     } catch (e) {
       notify(e.message, { error: true });
@@ -131,6 +140,20 @@ export default function ReviewView({ config, setConfig, target, setTarget, versi
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   });
+
+  const dismissAiFlag = async () => {
+    if (!rec) return;
+    try {
+      const d = await apiJson("/api/projects/ai-check/resolve", {
+        method: "POST",
+        body: JSON.stringify({ output_dir: config.output_dir, pair_name: pairName, filename: rec.filename, action: "dismiss" }),
+      });
+      setAiReport(d.report);
+      notify(`${rec.filename} AI flag dismissed.`);
+    } catch (e) {
+      notify(e.message, { error: true });
+    }
+  };
 
   const useAsCover = async () => {
     if (!rec) return;
@@ -228,7 +251,16 @@ export default function ReviewView({ config, setConfig, target, setTarget, versi
             label="Show"
             value={filter}
             onChange={(f) => { setFilter(f); setTest(null); }}
-            options={[["all", `All ${all.length}`], ["kept", `Kept ${count("kept")}`], ["quarantined", `Quarantined ${count("quarantined")}`], ["ghost", "Ghosting"], ...(different ? [["different", `Doesn't match ${different}`]] : []), ...(aiFlaggedHere ? [["ai", `AI flagged ${aiFlaggedHere}`]] : []), ...(odd.size ? [["odd", `Odd timing ${odd.size}`]] : [])]}
+            options={[
+              ["all", `All ${all.length}`],
+              ["kept", `Kept ${count("kept")}`],
+              ["quarantined", `Quarantined ${count("quarantined")}`],
+              ["ghost", "Ghosting"],
+              ...(different ? [["different", `Doesn't match ${different}`]] : []),
+              ["ai", aiFlaggedHere ? `AI flagged ${aiFlaggedHere}` : (aiReport ? "AI flagged 0" : "AI flagged")],
+              ...(aiCheckedHere ? [["ai_checked", `AI checked ${aiCheckedHere}`]] : []),
+              ...(odd.size ? [["odd", `Odd timing ${odd.size}`]] : []),
+            ]}
           />
         </div>
         <div className="row wrap">
@@ -246,7 +278,18 @@ export default function ReviewView({ config, setConfig, target, setTarget, versi
       </div>
 
       {!rec ? (
-        <div className="empty">{records === null ? "Loading frames" : "No frames match this filter."}</div>
+        <div className="empty">
+          {records === null ? "Loading frames"
+            : filter === "ai" ? (
+              !aiReport ? (
+                <>No AI check has been run on this project yet. <button className="link" onClick={() => setAiPanel(true)}>Open AI check</button></>
+              ) : aiCheckedHere > 0 ? (
+                <>AI check passed — no frames were flagged in this video ({aiCheckedHere} checked). <button className="link" onClick={() => setFilter("ai_checked")}>Browse {aiCheckedHere} AI-checked frames</button></>
+              ) : (
+                <>No frames from this video were flagged by the AI check. <button className="link" onClick={() => setAiPanel(true)}>Open AI check</button></>
+              )
+            ) : "No frames match this filter."}
+        </div>
       ) : (
         <div className="split g-review">
           <section className="card" style={{ padding: 18 }}>
@@ -266,6 +309,7 @@ export default function ReviewView({ config, setConfig, target, setTarget, versi
                 {shown.slice(start, start + STRIP).map((r) => (
                   <button key={r.filename} className={`thumb ${r === rec ? "active" : ""}`} title={r.filename} aria-label={`${r.filename}, ${r.status}`} aria-current={r === rec} onClick={(e) => { go(shown.indexOf(r)); e.currentTarget.blur(); }}>
                     <img src={img("lr", r.filename, { width: 180 })} alt="" loading="lazy" />
+                    {aiByFile.get(r.filename)?.flagged && <span title="Flagged by AI check" style={{ position: "absolute", inset: "0 0 auto 0", height: 4, background: "var(--accent)" }} />}
                     {r.status === "quarantined" && <span style={{ position: "absolute", inset: "auto 0 0 0", height: 5, background: "var(--orange)" }} />}
                   </button>
                 ))}
@@ -283,6 +327,11 @@ export default function ReviewView({ config, setConfig, target, setTarget, versi
               <button className={`btn ${rec.status === "kept" ? "" : "primary"}`} style={{ width: "100%" }} onClick={toggle}>
                 {rec.status === "kept" ? <><ShieldAlert size={16} /> Quarantine</> : <><ArchiveRestore size={16} /> Keep this frame</>}
               </button>
+              {aiByFile.get(rec.filename)?.flagged && aiByFile.get(rec.filename)?.resolution !== "dismissed" && (
+                <button className="btn sm" style={{ width: "100%", marginTop: 8 }} onClick={dismissAiFlag}>
+                  <Sparkles size={15} /> Dismiss AI flag
+                </button>
+              )}
               <button className="btn sm" style={{ width: "100%", marginTop: 8 }} onClick={useAsCover}>
                 <Image size={15} /> Use as cover
               </button>
@@ -307,7 +356,8 @@ export default function ReviewView({ config, setConfig, target, setTarget, versi
                   <>
                     <dt>AI check</dt>
                     <dd style={{ color: aiByFile.get(rec.filename).flagged ? "var(--orange-ink)" : "var(--green-ink)" }}>
-                      {aiByFile.get(rec.filename).verdict} ({Math.round((aiByFile.get(rec.filename).confidence || 0) * 100)}%) — {aiByFile.get(rec.filename).reason}
+                      {aiByFile.get(rec.filename).verdict} ({Math.round((aiByFile.get(rec.filename).confidence || 0) * 100)}%)
+                      {aiByFile.get(rec.filename).resolution ? ` [${aiByFile.get(rec.filename).resolution}]` : ""} — {aiByFile.get(rec.filename).reason}
                     </dd>
                   </>
                 )}
