@@ -315,6 +315,7 @@ class ExportResult:
     skipped: int = 0                 # unreadable, or HR not an exact multiple of LR
     variants: List[str] = field(default_factory=list)
     manifest_path: str = ""
+    top_frame: Optional[dict] = None
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -466,6 +467,8 @@ def _export(sources, export_dir, cfg, color, progress_cb, cancel_check) -> Expor
         items.sort(key=lambda x: -x["rank_score"])
         items = items[:max(1, math.ceil(len(items) * float(np.clip(cfg.keep_fraction, 0.05, 1.0)) - 1e-9))]
     res.kept_after_ranking = len(items)
+    if items:
+        res.top_frame = {"pair_name": items[0]["pair_name"], "filename": items[0]["orig_name"]}
     _name_items(items, cfg.naming_scheme)
 
     # 2. Hold out validation frames, at most a fifth so a small dataset keeps enough to train on

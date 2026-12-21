@@ -406,9 +406,12 @@ def count_records(recs: List[dict]) -> dict:
 
 def _describe_project(root: Path) -> dict:
     ws = ProjectWorkspace(root)
+    cover_p = root / "cover.jpg"
+    cover_mtime = cover_p.stat().st_mtime if cover_p.is_file() else 0.0
     info = {
         "name": root.name, "path": str(root), "pair_names": [], "pair_count": 0,
         "kept_count": 0, "quarantined_count": 0, "error": None,
+        "has_cover": cover_mtime > 0, "cover_mtime": cover_mtime,
         "updated": max(p.stat().st_mtime for p in (ws.config_path, ws.backup_path) if p.is_file()),
     }
     try:
@@ -442,7 +445,7 @@ def forget_project(project_dir: str | Path) -> None:
 _PROJECT_ITEMS = (
     ("frames", re.compile(r"pairs")),
     ("dataset", re.compile(r"EXPORT_DATASET(_\d+)?")),
-    ("settings", re.compile(r"_sync|_cache")),
+    ("settings", re.compile(r"_sync|_cache|summaries|cover\.jpg|summary\.(png|md)|ai_check\.json")),
     ("settings", re.compile(r"project\.json(\.bak)?")),
 )
 

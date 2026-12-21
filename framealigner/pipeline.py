@@ -267,6 +267,8 @@ def _process_frame(ws: ProjectWorkspace, pair: VideoPairSpec, cfg: PipelineConfi
     dest = ws.quarantine_dir(pair.name) if qc_res.quarantine else ws.aligned_dir(pair.name)
     imwrite_image(dest / "LR" / fname, al.lr_aligned)
     imwrite_image(dest / "HR" / fname, al.hr_aligned)
+    from .summary import write_frame_thumb
+    write_frame_thumb(ws, pair.name, fname, al.hr_aligned)
 
     # Quarantined frames get their variants too, so restoring one later is complete
     for vname in wanted_variants(cfg):

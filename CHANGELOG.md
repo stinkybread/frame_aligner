@@ -5,6 +5,7 @@ The code as it was at each point is in git: run `git log` in this folder.
 
 | When | Version | Owner | What changed | Details |
 |---|---|---|---|---|
+| 21 Dec 2026 | 1.3.0 | Antigravity | **User presets, live 48-tile mosaic, project covers and run summaries.** Save, update, rename, delete, export and import custom presets; watch up to 48 cached frame tiles fade in during runs; see `cover.jpg` project covers on Home (or pick one in Review); and get `summary.png` + `summary.md` cards after every run. | [15 Presets, mosaic, covers and summaries](docs/changes/15-presets-mosaic-covers-summary.md) |
 | 21 Dec 2026 | 1.2.1 | Antigravity | **Change ownership log and queue/resume polish.** Records original first-principles build and ownership across every release, fixes resumed-job time-left estimates, interval-mode resume spacing, post-crash pHash dedupe, and expired shutdown countdown cleanup. | [14 Ownership log and queue polish](docs/changes/14-ownership-and-queue-fixes.md) |
 | 21 Dec 2026 | 1.2.0 | Claude | **A queue for every project, pause, time left, alerts and shutdown.** Line up jobs from several projects, pause and resume, carry on after FrameAligner closed, see when it'll be done, get a chime and a Windows notification, and shut the PC down at the end. | [13 Queue, pause, alerts and shutdown](docs/changes/13-queue-pause-alerts-shutdown.md) |
 | 21 Dec 2026 | 1.1.5 | Claude | **About, and on GitHub.** An About button names the author, and the project is published with screenshots. | [12 About and GitHub](docs/changes/12-about-and-github.md) |

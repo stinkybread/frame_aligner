@@ -28,7 +28,20 @@ from pydantic import BaseModel
 
 from framealigner import __version__
 from framealigner.color import apply_color_variant
-from framealigner.config import ColorConfig, PipelineConfig, get_presets
+from framealigner.config import ColorConfig, PipelineConfig
+from framealigner.presets import (
+    delete_user_preset,
+    export_preset_payload,
+    import_preset_payload,
+    list_all_presets,
+    rename_user_preset,
+    save_user_preset,
+)
+from framealigner.summary import (
+    get_or_build_thumb,
+    load_run_summaries,
+    set_project_cover,
+)
 from framealigner.curation import free_export_dir
 from framealigner.pipeline import (
     export_project,
@@ -157,6 +170,34 @@ class LiveColorPreviewRequest(BaseModel):
     color: ColorConfig
 
 
+class SavePresetRequest(BaseModel):
+    name: str
+    config: dict
+    description: str = ""
+    key: Optional[str] = None
+
+
+class RenamePresetRequest(BaseModel):
+    key: str
+    name: str
+    description: Optional[str] = None
+
+
+class DeletePresetRequest(BaseModel):
+    key: str
+
+
+class ImportPresetRequest(BaseModel):
+    payload: dict
+    name: Optional[str] = None
+
+
+class SetCoverRequest(BaseModel):
+    output_dir: str
+    pair_name: str
+    filename: str
+
+
 # ============================================================================
 # SYSTEM & PRESETS
 # ============================================================================
@@ -182,7 +223,55 @@ def health():
 
 @app.get("/api/presets")
 def presets():
-    return get_presets()
+    return list_all_presets()
+
+
+@app.post("/api/presets/save")
+def api_save_preset(req: SavePresetRequest):
+    try:
+        key, entry = save_user_preset(req.name, req.config, req.description, key=req.key)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    return {"key": key, "preset": entry, "presets": list_all_presets()}
+
+
+@app.post("/api/presets/rename")
+def api_rename_preset(req: RenamePresetRequest):
+    try:
+        entry = rename_user_preset(req.key, req.name, req.description)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    return {"preset": entry, "presets": list_all_presets()}
+
+
+@app.post("/api/presets/delete")
+def api_delete_preset(req: DeletePresetRequest):
+    try:
+        deleted = delete_user_preset(req.key)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    if not deleted:
+        raise HTTPException(status_code=404, detail="That preset isn't there any more.")
+    return {"ok": True, "presets": list_all_presets()}
+
+
+@app.get("/api/presets/export")
+def api_export_preset(key: str = Query(...)):
+    try:
+        return export_preset_payload(key)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+
+
+@app.post("/api/presets/import")
+def api_import_preset(req: ImportPresetRequest):
+    try:
+        key, entry = import_preset_payload(req.payload, name_override=req.name)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    return {"key": key, "preset": entry, "presets": list_all_presets()}
 
 
 @app.post("/api/browse")
@@ -324,7 +413,7 @@ def api_create_project(req: CreateProjectRequest):
     if ws.exists():
         raise HTTPException(status_code=409, detail=f"Project already exists at {proj_dir}. Open it instead or pick a new name.")
 
-    preset_map = get_presets()
+    preset_map = list_all_presets()
     if req.preset and req.preset in preset_map:
         cfg = PipelineConfig.model_validate(preset_map[req.preset]["config"])
     else:
@@ -864,6 +953,61 @@ def preview_sync(
 def get_pair_records(pair_name: str, output_dir: str = Query(...)):
     ws, _ = _open(output_dir)
     return {"pair_name": pair_name, "records": ws.load_records(pair_name)}
+
+
+@app.get("/api/preview/thumb")
+def preview_thumb(
+    output_dir: str = Query(...),
+    pair_name: str = Query(...),
+    filename: str = Query(...),
+):
+    """Fast ~240px cached JPEG thumbnail for the live 48-tile mosaic."""
+    _check_frame_name(filename)
+    ws, _ = _open(output_dir)
+    jpg = get_or_build_thumb(ws, pair_name, filename)
+    if not jpg:
+        raise HTTPException(status_code=404, detail="Thumbnail not found")
+    return Response(content=jpg, media_type="image/jpeg", headers={"Cache-Control": "public, max-age=3600"})
+
+
+@app.get("/api/projects/cover")
+def get_project_cover(path: str = Query(...)):
+    ws, _ = _open(path)
+    cover_p = ws.root / "cover.jpg"
+    if not cover_p.is_file():
+        raise HTTPException(status_code=404, detail="No cover image yet")
+    return FileResponse(str(cover_p), media_type="image/jpeg", headers={"Cache-Control": "no-cache"})
+
+
+@app.post("/api/projects/cover")
+def api_set_project_cover(req: SetCoverRequest):
+    _check_frame_name(req.filename)
+    ws, _ = _open(req.output_dir)
+    try:
+        dst = set_project_cover(ws, req.pair_name, req.filename, manual=True)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    return {"ok": True, "cover_mtime": dst.stat().st_mtime}
+
+
+@app.get("/api/projects/summary")
+def api_project_summary(output_dir: str = Query(...)):
+    ws, _ = _open(output_dir)
+    return load_run_summaries(ws)
+
+
+@app.get("/api/projects/summary/image")
+def api_project_summary_image(output_dir: str = Query(...), file: str = Query("")):
+    ws, _ = _open(output_dir)
+    if file:
+        if not is_plain_name(file):
+            raise HTTPException(status_code=400, detail="Invalid summary file name.")
+        target = ws.root / "summaries" / file
+    else:
+        target = ws.root / "summary.png"
+    if not target.is_file():
+        raise HTTPException(status_code=404, detail="No run summary image yet")
+    return FileResponse(str(target), media_type="image/png", headers={"Cache-Control": "no-cache"})
 
 
 @app.get("/api/preview/aligned")

@@ -281,3 +281,20 @@ details[open] > summary svg { transform: rotate(180deg); }
 
 /* Queue */
 .queue-switches { display: flex; align-items: center; flex-wrap: wrap; gap: 10px 18px; margin-top: 14px; padding-top: 14px; border-top: 1px solid var(--line); }
+
+/* Project shelf covers */
+.proj-open.with-cover { padding: 0; overflow: hidden; }
+.proj-cover { width: 100%; aspect-ratio: 16 / 9; background: var(--thumb); overflow: hidden; }
+.proj-cover img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.proj-open.with-cover .proj-body { padding: 14px 18px 16px; display: flex; flex-direction: column; gap: 4px; flex: 1; }
+.proj-open:not(.with-cover) .proj-body { display: flex; flex-direction: column; gap: 4px; flex: 1; }
+.proj-card .btn { background: var(--surface); }
+
+/* Live 48-tile mosaic */
+.mosaic { display: grid; grid-template-columns: repeat(auto-fill, minmax(112px, 1fr)); gap: 8px; }
+.mosaic-tile { animation: tileIn 0.35s ease-out both; border-radius: 10px; }
+@keyframes tileIn { from { opacity: 0; transform: scale(0.94); } to { opacity: 1; transform: scale(1); } }
+
+/* Run summary & presets */
+.summary-img { width: 100%; max-width: 960px; height: auto; border-radius: var(--r-md); display: block; border: 1px solid var(--line); }
+.preset-bar { background: var(--surface); border-radius: var(--r-md); padding: 14px 16px; margin-bottom: 12px; }

@@ -79,6 +79,22 @@ export function alignedPreviewUrl(outputDir, pairName, filename, view = "lr", { 
   return `/api/preview/aligned?${q.toString()}`;
 }
 
+export function thumbUrl(outputDir, pairName, filename, version = 0) {
+  const q = new URLSearchParams({ output_dir: outputDir, pair_name: pairName, filename, v: String(version) });
+  return `/api/preview/thumb?${q.toString()}`;
+}
+
+export function coverUrl(projectPath, mtime = 0) {
+  const q = new URLSearchParams({ path: projectPath, v: String(Math.round(mtime || 0)) });
+  return `/api/projects/cover?${q.toString()}`;
+}
+
+export function summaryImageUrl(outputDir, file = "", version = 0) {
+  const q = new URLSearchParams({ output_dir: outputDir, v: String(version) });
+  if (file) q.set("file", file);
+  return `/api/projects/summary/image?${q.toString()}`;
+}
+
 export const samePath = (a, b) => {
   const norm = (p) => (p || "").trim().replace(/[\\/]+$/, "").toLowerCase();
   return norm(a) === norm(b);

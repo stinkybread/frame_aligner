@@ -1,5 +1,6 @@
-import React, { useEffect, useRef } from "react";
-import { ChevronDown, X } from "lucide-react";
+import React, { useEffect, useRef, useState } from "react";
+import { BookmarkPlus, ChevronDown, Download, Pencil, Trash2, Upload, X } from "lucide-react";
+import { apiJson } from "../api";
 import { patchSection, setVariant } from "../settings";
 import { Field, NumberInput, Select } from "./fields";
 
@@ -58,8 +59,16 @@ const GROUPS = [
   ]],
 ];
 
-export default function SettingsDrawer({ config, setConfig, presetLabel, device, raft, onClose }) {
+export default function SettingsDrawer({ config, setConfig, presets = {}, activePreset = "", onPresetsChanged, onApplyPreset, presetLabel, device, raft, notify, onClose }) {
   const ref = useRef(null);
+  const fileRef = useRef(null);
+  const [saving, setSaving] = useState(false);
+  const [presetName, setPresetName] = useState("");
+  const [presetDesc, setPresetDesc] = useState("");
+  const [renaming, setRenaming] = useState(null); // { key, name }
+  const customKeys = Object.keys(presets).filter((k) => presets[k]?.custom);
+  const activeIsCustom = Boolean(activePreset && presets[activePreset]?.custom);
+
   useEffect(() => {
     const before = document.activeElement;
     ref.current?.focus();
@@ -70,6 +79,94 @@ export default function SettingsDrawer({ config, setConfig, presetLabel, device,
       before?.focus?.();
     };
   }, []);
+
+  const savePreset = async (e) => {
+    e.preventDefault();
+    if (!presetName.trim()) return;
+    try {
+      const d = await apiJson("/api/presets/save", {
+        method: "POST",
+        body: JSON.stringify({ name: presetName.trim(), description: presetDesc.trim(), config }),
+      });
+      onPresetsChanged?.(d.presets);
+      setPresetName("");
+      setPresetDesc("");
+      setSaving(false);
+      notify?.(`Saved preset "${d.preset.label}".`);
+    } catch (err) {
+      notify?.(err.message, { error: true });
+    }
+  };
+
+  const updateCurrentPreset = async () => {
+    if (!activeIsCustom) return;
+    const p = presets[activePreset];
+    try {
+      const d = await apiJson("/api/presets/save", {
+        method: "POST",
+        body: JSON.stringify({ key: activePreset, name: p.label, description: p.description || "", config }),
+      });
+      onPresetsChanged?.(d.presets);
+      notify?.(`Updated "${p.label}".`);
+    } catch (err) {
+      notify?.(err.message, { error: true });
+    }
+  };
+
+  const doRename = async (e) => {
+    e.preventDefault();
+    if (!renaming?.name.trim()) return;
+    try {
+      const d = await apiJson("/api/presets/rename", {
+        method: "POST",
+        body: JSON.stringify({ key: renaming.key, name: renaming.name.trim() }),
+      });
+      onPresetsChanged?.(d.presets);
+      setRenaming(null);
+      notify?.(`Renamed to "${d.preset.label}".`);
+    } catch (err) {
+      notify?.(err.message, { error: true });
+    }
+  };
+
+  const doDelete = async (key) => {
+    try {
+      const d = await apiJson("/api/presets/delete", { method: "POST", body: JSON.stringify({ key }) });
+      onPresetsChanged?.(d.presets);
+      notify?.("Preset deleted.");
+    } catch (err) {
+      notify?.(err.message, { error: true });
+    }
+  };
+
+  const doExport = async (key) => {
+    try {
+      const data = await apiJson(`/api/presets/export?${new URLSearchParams({ key })}`);
+      const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `${(data.label || key).replace(/[^a-z0-9._-]+/gi, "_")}.json`;
+      a.click();
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      notify?.(err.message, { error: true });
+    }
+  };
+
+  const doImport = async (e) => {
+    const f = e.target.files?.[0];
+    e.target.value = "";
+    if (!f) return;
+    try {
+      const payload = JSON.parse(await f.text());
+      const d = await apiJson("/api/presets/import", { method: "POST", body: JSON.stringify({ payload }) });
+      onPresetsChanged?.(d.presets);
+      notify?.(`Imported preset "${d.preset.label}".`);
+    } catch (err) {
+      notify?.(err.message || "Could not read that preset file.", { error: true });
+    }
+  };
 
   const render = (f) => {
     if (f.when && !f.when(config)) return null;
@@ -117,6 +214,57 @@ export default function SettingsDrawer({ config, setConfig, presetLabel, device,
           </div>
           <button className="btn icon" onClick={onClose} aria-label="Close settings"><X size={18} /></button>
         </div>
+
+        <div className="preset-bar">
+          <div className="row wrap" style={{ gap: 8 }}>
+            <button className="btn sm primary" onClick={() => setSaving((s) => !s)}><BookmarkPlus size={14} /> Save as preset</button>
+            {activeIsCustom && <button className="btn sm" onClick={updateCurrentPreset}>Update "{presets[activePreset].label}"</button>}
+            <button className="btn sm" onClick={() => fileRef.current?.click()}><Upload size={14} /> Load .json</button>
+            <input ref={fileRef} type="file" accept=".json,application/json" style={{ display: "none" }} onChange={doImport} />
+          </div>
+          {saving && (
+            <form className="stack" style={{ marginTop: 10, gap: 8 }} onSubmit={savePreset}>
+              <input className="input sm" autoFocus placeholder="Preset name (e.g. LaserDisc NTSC, stretched)" value={presetName} onChange={(e) => setPresetName(e.target.value)} />
+              <input className="input sm" placeholder="Short note (optional)" value={presetDesc} onChange={(e) => setPresetDesc(e.target.value)} />
+              <div className="row">
+                <button className="btn sm primary" type="submit" disabled={!presetName.trim()}>Save preset</button>
+                <button className="btn sm" type="button" onClick={() => setSaving(false)}>Cancel</button>
+              </div>
+            </form>
+          )}
+          {customKeys.length > 0 && (
+            <details style={{ marginTop: 10, marginBottom: 0 }}>
+              <summary style={{ padding: "10px 12px", fontSize: 13.5 }}>Your saved presets ({customKeys.length})<ChevronDown size={15} /></summary>
+              <div className="stack" style={{ padding: "0 12px 12px", gap: 8 }}>
+                {customKeys.map((k) => {
+                  const p = presets[k];
+                  const isRenaming = renaming?.key === k;
+                  return (
+                    <div key={k} className="row between" style={{ gap: 6 }}>
+                      {isRenaming ? (
+                        <form className="row grow" onSubmit={doRename} style={{ gap: 6 }}>
+                          <input className="input sm grow" autoFocus value={renaming.name} onChange={(e) => setRenaming({ ...renaming, name: e.target.value })} />
+                          <button className="btn sm primary" type="submit">Save</button>
+                          <button className="btn sm" type="button" onClick={() => setRenaming(null)}>Cancel</button>
+                        </form>
+                      ) : (
+                        <>
+                          <button className="pick-btn ellipsis small" style={{ fontWeight: 500 }} onClick={() => onApplyPreset?.(k)} title="Apply this preset">{p.label}</button>
+                          <div className="row" style={{ gap: 2 }}>
+                            <button className="btn bare sm icon" title="Rename" onClick={() => setRenaming({ key: k, name: p.label })}><Pencil size={13} /></button>
+                            <button className="btn bare sm icon" title="Save as .json file" onClick={() => doExport(k)}><Download size={13} /></button>
+                            <button className="btn bare sm icon" title="Delete preset" onClick={() => doDelete(k)}><Trash2 size={13} /></button>
+                          </div>
+                        </>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            </details>
+          )}
+        </div>
+
         {GROUPS.map(([title, fields], i) => (
           <details key={title} open={i === 0}>
             <summary>{title}<ChevronDown size={18} /></summary>

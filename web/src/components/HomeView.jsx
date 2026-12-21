@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from "react";
 import { FolderOpen, Trash2 } from "lucide-react";
-import { apiJson, browseNative, joinPath, plural, samePath } from "../api";
+import { apiJson, browseNative, coverUrl, joinPath, plural, samePath } from "../api";
 import { Field, Select } from "./fields";
 
 export default function HomeView({ currentDir, presets, jobDir, onOpened, onContinue, onDelete, notify }) {
@@ -91,7 +91,13 @@ export default function HomeView({ currentDir, presets, jobDir, onOpened, onCont
                 const isOpen = samePath(p.path, currentDir);
                 return (
                   <div key={p.path} className="proj-card">
-                  <button disabled={busy} className={`proj-open ${isOpen ? "current" : ""}`} title={p.path} onClick={() => open(p.path)}>
+                  <button disabled={busy} className={`proj-open ${isOpen ? "current" : ""} ${p.has_cover ? "with-cover" : ""}`} title={p.path} onClick={() => open(p.path)}>
+                    {p.has_cover && (
+                      <div className="proj-cover">
+                        <img src={coverUrl(p.path, p.cover_mtime)} alt="" loading="lazy" />
+                      </div>
+                    )}
+                    <div className="proj-body">
                     <h3>{p.name}</h3>
                     {p.error ? (
                       <span className="small" style={{ color: "var(--red-ink)", overflowWrap: "anywhere" }}>{p.error}</span>
@@ -106,6 +112,7 @@ export default function HomeView({ currentDir, presets, jobDir, onOpened, onCont
                       {!p.error && <span className="tag" style={{ background: "var(--surface)" }}>{plural(p.pair_count, "video")}</span>}
                       {p.kept_count > 0 && <span className="tag ok">{plural(p.kept_count, "frame")} kept</span>}
                     </span>
+                    </div>
                   </button>
                   <button className="btn bare sm icon" disabled={busy || samePath(p.path, jobDir)} aria-label={`Delete ${p.name}`} title={samePath(p.path, jobDir) ? "Can't be deleted while it runs" : "Delete project"} onClick={() => onDelete(p)}><Trash2 size={15} /></button>
                   </div>

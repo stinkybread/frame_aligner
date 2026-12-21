@@ -224,7 +224,7 @@ export default function App() {
           break;
         case "pair_item":
           setRawJob((prev) => mergePair(prev, msg.pair_id, pick(msg, ["counts"])));
-          if (here() && msg.record) setFrames((prev) => [msg.record, ...prev].slice(0, 36));
+          if (here() && msg.record) setFrames((prev) => [msg.record, ...prev].slice(0, 48));
           break;
         case "sync_ready":
           if (here()) setSyncMap((prev) => ({ ...prev, [msg.pair_id]: msg.data }));
@@ -438,7 +438,19 @@ export default function App() {
       </main>
 
       {settingsOpen && config && (
-        <SettingsDrawer config={config} setConfig={setConfig} presetLabel={presets[activePreset]?.label} raft={health ? health.raft : true} device={health ? (health.cuda ? "graphics card" : "processor") : ""} onClose={() => setSettingsOpen(false)} />
+        <SettingsDrawer
+          config={config}
+          setConfig={setConfig}
+          presets={presets}
+          activePreset={activePreset}
+          onPresetsChanged={setPresets}
+          onApplyPreset={applyPreset}
+          presetLabel={presets[activePreset]?.label}
+          raft={health ? health.raft : true}
+          device={health ? (health.cuda ? "graphics card" : "processor") : ""}
+          notify={notify}
+          onClose={() => setSettingsOpen(false)}
+        />
       )}
 
       {deleting && <DeleteProject project={deleting} onClose={() => setDeleting(null)} onDeleted={deleted} notify={notify} />}

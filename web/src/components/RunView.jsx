@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
 import { ChevronDown, FolderOpen, Pause, Play, Square } from "lucide-react";
-import { alignedPreviewUrl, openFolder, plural } from "../api";
+import { apiJson, openFolder, plural, summaryImageUrl, thumbUrl } from "../api";
 import { runMessage, runStatus, totals } from "../status";
 import AlignVisual from "./AlignVisual";
 import { QueueCard, TimeLeft } from "./QueueParts";
@@ -22,9 +22,17 @@ function Elapsed({ job }) {
 
 export default function RunView({ config, job, summary, frames, logs, version, queue, anyJob, onRunPipeline, onAlignOnly, onCancel, onPause, onResume, onGo, onOpenFrame, notify }) {
   const log = useRef(null);
+  const [runSummary, setRunSummary] = useState(null);
   useEffect(() => {
     if (log.current) log.current.scrollTop = log.current.scrollHeight;
   }, [logs.length]);
+
+  useEffect(() => {
+    if (!config?.output_dir) return;
+    apiJson(`/api/projects/summary?${new URLSearchParams({ output_dir: config.output_dir })}`)
+      .then((d) => setRunSummary(d))
+      .catch(() => {});
+  }, [config?.output_dir, version, job.finished_at]);
 
   const videos = config.pairs.filter((p) => p.enabled);
   // Sync and export jobs have their own pages; this one is about aligning
@@ -154,14 +162,42 @@ export default function RunView({ config, job, summary, frames, logs, version, q
         </div>
       )}
 
+      {runSummary?.latest && !running && (
+        <section className="card summary-card">
+          <div className="card-head">
+            <div>
+              <h2 className="title">Last run summary</h2>
+              <span className="dim small num">
+                {runSummary.latest.job_label} · {runSummary.latest.finished_str} · {runSummary.latest.videos_done}/{runSummary.latest.videos_total} videos · {plural(runSummary.latest.kept || 0, "frame")} kept
+                {runSummary.latest.quarantined ? `, ${runSummary.latest.quarantined.toLocaleString()} quarantined` : ""}
+                {runSummary.latest.tiles ? `, ${plural(runSummary.latest.tiles, "tile")} exported` : ""}
+              </span>
+            </div>
+            <button className="btn sm" onClick={() => openFolder(config.output_dir).catch((e) => notify(e.message, { error: true }))}>
+              <FolderOpen size={14} /> Open project folder
+            </button>
+          </div>
+          {runSummary.has_image && (
+            <img
+              className="summary-img"
+              src={summaryImageUrl(config.output_dir, runSummary.latest.image_file, runSummary.latest.finished_at)}
+              alt={`Summary for ${runSummary.latest.project_name}`}
+            />
+          )}
+        </section>
+      )}
+
       {frames.length > 0 && (
         <section className="card">
-          <div className="card-head"><h2 className="title">Latest frames</h2><span className="dim small">Click one to inspect it</span></div>
-          <div className="thumbs">
-            {frames.slice(0, 18).map((f) => (
-              <button key={`${f.pair_name}/${f.filename}`} className="thumb" title={f.filename} onClick={() => onOpenFrame(f.pair_name, f.filename)}>
-                <img src={alignedPreviewUrl(config.output_dir, f.pair_name, f.filename, "hr", { width: 320, version })} alt={f.filename} loading="lazy" />
-                <em className={f.status === "kept" ? "" : "q"}>{f.status === "kept" ? "Kept" : "Quarantined"}</em>
+          <div className="card-head">
+            <h2 className="title">Live frames ({Math.min(48, frames.length)})</h2>
+            <span className="dim small">New frames fade in as they finish. Click any tile to inspect it in Review.</span>
+          </div>
+          <div className="mosaic">
+            {frames.slice(0, 48).map((f) => (
+              <button key={`${f.pair_name}/${f.filename}`} className="thumb mosaic-tile" title={f.filename} onClick={() => onOpenFrame(f.pair_name, f.filename)}>
+                <img src={thumbUrl(config.output_dir, f.pair_name, f.filename, version)} alt={f.filename} loading="lazy" />
+                <em className={f.status === "kept" ? "" : "q"}>{f.status === "kept" ? "Kept" : "Q"}</em>
               </button>
             ))}
           </div>

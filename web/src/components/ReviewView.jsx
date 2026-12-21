@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { ArchiveRestore, ChevronDown, ChevronLeft, ChevronRight, ShieldAlert, Square } from "lucide-react";
+import { ArchiveRestore, ChevronDown, ChevronLeft, ChevronRight, Image, ShieldAlert, Square } from "lucide-react";
 import { alignedPreviewUrl, apiJson, fmtTimeMs } from "../api";
 import { Field, Segmented, Select } from "./fields";
 import WipeCompare from "./WipeCompare";
@@ -112,6 +112,19 @@ export default function ReviewView({ config, setConfig, target, setTarget, versi
     return () => window.removeEventListener("keydown", onKey);
   });
 
+  const useAsCover = async () => {
+    if (!rec) return;
+    try {
+      await apiJson("/api/projects/cover", {
+        method: "POST",
+        body: JSON.stringify({ output_dir: config.output_dir, pair_name: pairName, filename: rec.filename }),
+      });
+      notify("Project cover updated.");
+    } catch (e) {
+      notify(e.message, { error: true });
+    }
+  };
+
   const restoreAll = async () => {
     try {
       const d = await apiJson(`/api/pairs/${encodeURIComponent(pairName)}/restore-all`, { method: "POST", body: JSON.stringify({ path: config.output_dir }) });
@@ -223,6 +236,9 @@ export default function ReviewView({ config, setConfig, target, setTarget, versi
               </div>
               <button className={`btn ${rec.status === "kept" ? "" : "primary"}`} style={{ width: "100%" }} onClick={toggle}>
                 {rec.status === "kept" ? <><ShieldAlert size={16} /> Quarantine</> : <><ArchiveRestore size={16} /> Keep this frame</>}
+              </button>
+              <button className="btn sm" style={{ width: "100%", marginTop: 8 }} onClick={useAsCover}>
+                <Image size={15} /> Use as cover
               </button>
               <dl className="facts num" style={{ marginTop: 18 }}>
                 <dt>File</dt><dd>{rec.filename}</dd>

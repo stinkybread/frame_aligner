@@ -16,8 +16,9 @@ import uuid
 from pathlib import Path
 from typing import Callable, List, Optional, Tuple
 
+from framealigner.summary import write_run_summary
 from framealigner.utils import write_json
-from framealigner.workspace import norm_path_key
+from framealigner.workspace import ProjectWorkspace, norm_path_key
 
 from . import notify
 
@@ -334,6 +335,15 @@ class JobQueue:
                     self._learn(item)
                 item["resume"] = False
                 self._resume_p0 = None
+                if item["state"] == "done":
+                    try:
+                        ws_done = ProjectWorkspace(item["project_dir"])
+                        if ws_done.exists():
+                            item["summary"] = write_run_summary(
+                                ws_done, item["kind"], state.get("result"), item.get("active_sec") or 0.0
+                            )
+                    except Exception:
+                        traceback.print_exc()
                 if cancelled:
                     self.held = True  # Stop means stop, not "skip to the next one"
                 finished = [i for i in self.items if i["state"] in ("done", "failed", "stopped")]
