@@ -1,8 +1,18 @@
 # FrameAligner
 
-Turns pairs of low and high resolution videos, such as a LaserDisc or DVD and a Blu-ray of the same show, into paired image datasets for training super-resolution models.
+**Turn real-world video pairs (LaserDisc, VHS, DVD, or TV capture + Blu-ray/4K) into clean, sub-pixel-aligned paired datasets for super-resolution training — locally in your browser, with zero external CLI tools.**
 
-It finds where the two videos match in time, lines up every frame to a fraction of a pixel, sets aside frames that don't truly match, and exports ranked tiles ready for training. It runs on your own computer, in your browser.
+Real captures almost never line up by frame number: clocks drift, PAL runs 4% fast, LaserDiscs split across sides, analog decks stretch one edge of the frame, and Blu-ray remasters crop or re-edit scenes. FrameAligner solves the whole pipeline end to end — sync, sub-pixel alignment, quality control, colour regrading, visual review, and tiled dataset export — so you spend your time training models instead of hand-cleaning frames.
+
+### Why FrameAligner (Key Benefits & Features)
+- **Syncs messy real-world timelines automatically:** Handles arbitrary offsets, speed differences, LaserDisc side breaks, commercial cuts, and 4:3 vs. 16:9 / anamorphic framing without manual alignment.
+- **Sub-pixel alignment that keeps LR authentic:** Warps only the HR master (including persistent analog capture stretch) onto `scale × LR` so low-res degradations stay 100% untouched.
+- **Reversible quality control, never destructive:** Automatically detects telecine/blend ghosting, swapped credits, missing objects, and local misalignment, quarantining suspect frames instead of deleting them.
+- **Built for full shows & unattended overnight runs:** Multi-project queue with pause/resume, crash recovery from the last saved frame, live 48-tile mosaic, ETA, optional PC auto-shutdown, custom presets, and 8 built-in ambient lounge tracks.
+- **Smarter multi-episode curation:** Detects and skips repeated anime/TV openings & endings across episodes (visually verifying so redrawn OPs stay kept), removes cross-episode duplicates at export, and outputs Pareto-ranked tiles, held-out `VAL/` splits, and a `manifest.json`.
+- **Optional local AI visual audit:** Run an advisory local vision model (Ollama or any OpenAI-compatible server, with automatic GPU VRAM handoff from RAFT) with live per-frame comments, summary notes, and dedicated **AI flagged** / **AI checked** filters in Review.
+- **Monitor from anywhere:** Pair a phone on your Wi-Fi via QR code + 6-digit PIN to watch or pause runs, and send crisp HiDPI `summary.png` run cards to Discord or Telegram.
+- **Zero external CLI dependencies:** No `ffmpeg.exe`, `ffprobe.exe`, or `ImgAlign.exe` — everything runs in-process with PyAV, plus a one-click self-bootstrapping Windows zip if you don't want to install Python.
 
 ![Videos page: two videos ready, one click to a dataset](docs/images/videos.jpg)
 
@@ -28,7 +38,7 @@ It finds where the two videos match in time, lines up every frame to a fraction 
 
 ![Export page](docs/images/export.jpg)
 
-Four themes are built in: Rose, Sky, Dusk and Pitch black.
+Four themes are built in: **Pitch black** (default), **Dusk**, **Rose**, and **Sky**.
 
 ![The Sky, Dusk and Pitch black themes](docs/images/themes.jpg)
 
@@ -81,7 +91,7 @@ Made by Vaibhav Bhat, [github.com/stinkybread](https://github.com/stinkybread).
 
 - **Original build (v1.0.0, from SRDC9):** Antigravity (Google DeepMind)
 - **Hardening, distortion modeling, UI redesign, packaging & queue (v1.0.1–v1.2.0):** Claude
-- **Queue polish, presets, summaries, phone watch/alerts, OP/ED repeat detection & AI visual check (v1.2.1–v1.6.0):** Antigravity (Google DeepMind)
+- **Queue polish, presets, summaries, phone watch/alerts, OP/ED repeat detection, ambient lounge tracks & AI visual check (v1.2.1–v1.6.6):** Antigravity (Google DeepMind)
 
 Full change history with per-release ownership is in [CHANGELOG.md](CHANGELOG.md).
 
