@@ -36,6 +36,42 @@ def test_risk_stratified_sampling_balances_borderline_and_random():
     assert set(borderline) == {f"ep1_{i:05d}.png" for i in range(1, 6)}
 
 
+def test_risk_score_handles_real_dict_content_score():
+    """Regression: real QC records store content_score as a dict, not a float."""
+    recs = [
+        {
+            "filename": "ep1_00001.png",
+            "status": "kept",
+            "align": {"ncc_after": 0.94},
+            "qc": {
+                "ghost_score": 0.05,
+                "misplaced_pct": 1.2,
+                "content_score": {"moved": 2, "far_off": 15, "only_lr": 30, "only_hr": 20, "density": 14.5},
+            },
+        },
+        {
+            "filename": "ep1_00002.png",
+            "status": "kept",
+            "align": {"ncc_after": 0.98},
+            "qc": {
+                "ghost_score": 0.01,
+                "misplaced_pct": 0.0,
+                "content_score": {"moved": 0, "far_off": 0, "only_lr": 0, "only_hr": 0, "density": 0.0},
+            },
+        },
+        {
+            "filename": "ep1_00003.png",
+            "status": "kept",
+            "align": None,
+            "qc": None,
+        },
+    ]
+    picked = select_ai_sample(recs, fraction=0.5, min_n=2, max_n=2)
+    assert len(picked) == 2
+    # The frame with moved=2, density=14.5 must be ranked first as borderline
+    assert picked[0][0]["filename"] == "ep1_00001.png" and picked[0][1] == "borderline"
+
+
 def test_composite_image_and_defensive_vlm_parsing():
     hr = picture(320, 240, seed=11)
     lr = cv2.resize(hr, (160, 120), interpolation=cv2.INTER_AREA)

@@ -750,17 +750,21 @@ def _align_task(ws, cfg, targets, done=(), resume_id=None):
 
 
 def _pipeline_task(ws, cfg, targets, export_root: Path, done=(), resume_id=None):
-    """One-click run: sync -> align & QC -> curated export, using the project's settings."""
+    """One-click run: sync -> align & QC -> curated export (-> optional advisory AI check)."""
+    want_ai = bool(cfg.qc.enable_ai_check and load_ai_settings().get("model"))
     # Share of the overall progress bar given to each step
-    sync_end, align_end = 0.15, 0.90
+    sync_end = 0.15
+    align_end = 0.84 if want_ai else 0.90
+    export_end = 0.93 if want_ai else 1.0
+    total_steps = 4 if want_ai else 3
 
     def _task(emit, is_cancelled):
-        result = {"output_dir": cfg.output_dir, "pairs": [], "failed": [], "export": None, "stopped": False}
+        result = {"output_dir": cfg.output_dir, "pairs": [], "failed": [], "export": None, "ai_check": None, "stopped": False}
 
         # 1. Sync (pairs that already have a good sync are reused)
-        emit({"type": "log", "message": f"Step 1/3: syncing {len(targets)} video(s)"})
+        emit({"type": "log", "message": f"Step 1/{total_steps}: syncing {len(targets)} video(s)"})
         synced, failed, stopped = _sync_targets(
-            ws, targets, cfg, _scaled_emit(emit, 0.0, sync_end, "Step 1/3 - "), is_cancelled, reuse_cached=True,
+            ws, targets, cfg, _scaled_emit(emit, 0.0, sync_end, f"Step 1/{total_steps} - "), is_cancelled, reuse_cached=True,
         )
         result["failed"].extend(failed)
         if stopped:
@@ -769,9 +773,9 @@ def _pipeline_task(ws, cfg, targets, export_root: Path, done=(), resume_id=None)
             raise RuntimeError("No video could be synced. " + _failure_text(failed))
 
         # 2. Align + QC + color variants
-        emit({"type": "log", "message": f"Step 2/3: aligning {len(synced)} video(s)"})
+        emit({"type": "log", "message": f"Step 2/{total_steps}: aligning {len(synced)} video(s)"})
         summaries, failed, stopped = _align_targets(
-            ws, synced, cfg, _scaled_emit(emit, sync_end, align_end, "Step 2/3 - "), is_cancelled, done, resume_id,
+            ws, synced, cfg, _scaled_emit(emit, sync_end, align_end, f"Step 2/{total_steps} - "), is_cancelled, done, resume_id,
         )
         result["pairs"] = summaries
         result["failed"].extend(failed)
@@ -784,14 +788,32 @@ def _pipeline_task(ws, cfg, targets, export_root: Path, done=(), resume_id=None)
             )
 
         # 3. Curate + export
-        emit({"type": "log", "message": "Step 3/3: exporting"})
+        emit({"type": "log", "message": f"Step 3/{total_steps}: exporting"})
+        aligned_pairs = [p for p in synced if p.id in aligned]
         try:
             result["export"] = _export(
-                ws, cfg, [p for p in synced if p.id in aligned], export_root,
-                _scaled_emit(emit, align_end, 1.0, "Step 3/3 - "), is_cancelled,
+                ws, cfg, aligned_pairs, export_root,
+                _scaled_emit(emit, align_end, export_end, f"Step 3/{total_steps} - "), is_cancelled,
             )
         except JobCancelled:
             result["stopped"] = True
+            return result
+
+        # 4. Optional advisory AI visual check (non-fatal if local VLM server is unreachable)
+        if want_ai:
+            emit({"type": "log", "message": f"Step 4/{total_steps}: running advisory AI visual check"})
+            ai_emit = _scaled_emit(emit, export_end, 1.0, f"Step 4/{total_steps} - ")
+            try:
+                def _ai_pcb(msg: str, frac: float):
+                    ai_emit({"type": "progress", "stage": "ai_check", "message": msg, "progress": round(frac, 3)})
+                rep = run_ai_check_for_project(ws, aligned_pairs, progress_cb=_ai_pcb, cancel_check=is_cancelled)
+                result["ai_check"] = rep
+                emit({"type": "ai_check_ready", "report": rep})
+                emit({"type": "log", "message": f"AI visual check: {rep['ok']}/{rep['checked']} passed, {rep['flagged']} flagged for review"})
+            except JobCancelled:
+                result["stopped"] = True
+            except Exception as exc:
+                emit({"type": "log", "level": "error", "message": f"AI visual check skipped: {exc}"})
         return result
 
     return _task

@@ -17,11 +17,10 @@ import VideosView from "./components/VideosView";
 import SyncView from "./components/SyncView";
 import RunView from "./components/RunView";
 import ReviewView from "./components/ReviewView";
-import AiCheckView from "./components/AiCheckView";
 import ExportView from "./components/ExportView";
 import SettingsDrawer from "./components/SettingsDrawer";
 
-const STEPS = [["videos", "Videos"], ["sync", "Sync"], ["export", "Export"], ["review", "Review"], ["ai", "AI check"], ["run", "Queue"]];
+const STEPS = [["videos", "Videos"], ["sync", "Sync"], ["export", "Export"], ["review", "Review"], ["run", "Queue"]];
 const IDLE = { running: false, busy: false, job_type: null, stage: "", progress: 0, message: "", pairs: {}, result: null, error: null, output_dir: "" };
 const SESSION = "framealigner.session";
 
@@ -473,14 +472,14 @@ export default function App() {
             onOpenFrame={(pairName, filename) => { setTarget({ pairName, filename }); go("review"); }}
           />
         ) : view === "review" ? (
-          <ReviewView {...shared} target={target} setTarget={setTarget} onCounts={onCounts} onRecheck={() => start("/api/jobs/recheck", { pair_ids: null })} onCancel={cancel} />
-        ) : view === "ai" ? (
-          <AiCheckView
+          <ReviewView
             {...shared}
+            target={target}
+            setTarget={setTarget}
+            onCounts={onCounts}
+            onRecheck={() => start("/api/jobs/recheck", { pair_ids: null })}
             onStartAiCheck={() => start("/api/jobs/ai-check", { pair_ids: null }, "run")}
             onCancel={cancel}
-            onOpenFrame={(pairName, filename) => { setTarget({ pairName, filename }); go("review"); }}
-            onCounts={onCounts}
           />
         ) : (
           <ExportView {...shared} onCancel={cancel} lastExport={lastExport} onExport={(dir) => start("/api/jobs/export", { export_dir: dir })} />

@@ -19,6 +19,7 @@ const GROUPS = [
     tog("qc", "enable_content_check", "Different picture check", "Sets aside frames where LR and HR don't show the same thing, such as credits in another font"),
     tog("align", "correct_distortion", "Follow a stretched LR", "Looks for a stretch that is the same in every LR frame, as tape and disc captures can have, and bends HR to match it"),
     tog("qc", "enable_lineup_check", "Line-up check", "Sets aside frames where part of the picture doesn't line up"),
+    tog("qc", "enable_ai_check", "AI visual check in pipeline", "Runs your local vision model on ~5% of kept frames at the end of a full pipeline (advisory only; set model in Review → AI check)"),
     tog("sync", "enable_mutual_fov", "Match field of view", "Handles 4:3 against 16:9, pan-and-scan and stretched pixels"),
   ]],
   ["Colour", [

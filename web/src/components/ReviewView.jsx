@@ -1,7 +1,8 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { ArchiveRestore, ChevronDown, ChevronLeft, ChevronRight, Image, ShieldAlert, Square } from "lucide-react";
+import { ArchiveRestore, ChevronDown, ChevronLeft, ChevronRight, Image, ShieldAlert, Sparkles, Square } from "lucide-react";
 import { alignedPreviewUrl, apiJson, fmtTimeMs } from "../api";
 import { Field, Segmented, Select } from "./fields";
+import AiCheckView from "./AiCheckView";
 import WipeCompare from "./WipeCompare";
 
 const METHODS = [["coupled_regrade", "Tone curve + 3×3"], ["lab_meanstd", "Lab mean-std"], ["lab_pdf", "Lab PDF"], ["histogram", "RGB histogram"], ["reinhard", "Reinhard"]];
@@ -18,12 +19,14 @@ function oddTiming(records) {
   return new Set(odd.map((r) => r.filename));
 }
 
-export default function ReviewView({ config, setConfig, target, setTarget, version, summary, job, onCounts, onRecheck, onCancel, onGo, notify }) {
+export default function ReviewView({ config, setConfig, target, setTarget, version, summary, job, onCounts, onRecheck, onStartAiCheck, onCancel, onGo, notify }) {
   const names = config.pairs.map((p) => p.name);
   // Open on a video that actually has frames
   const pairName = names.includes(target.pairName) ? target.pairName
     : names.find((n) => (summary[n]?.kept || 0) + (summary[n]?.quarantined || 0) > 0) || names[0] || "";
   const [records, setRecords] = useState(null);
+  const [aiReport, setAiReport] = useState(null);
+  const [aiPanel, setAiPanel] = useState(false);
   const [filter, setFilter] = useState("all");
   const [sort, setSort] = useState("time");
   const [file, setFile] = useState(target.filename || "");
@@ -44,18 +47,33 @@ export default function ReviewView({ config, setConfig, target, setTarget, versi
       .catch((e) => { setRecords([]); notify(e.message, { error: true }); });
   };
   useEffect(() => { setRecords(null); load(); }, [pairName, config.output_dir, version]);
+  useEffect(() => {
+    if (!config?.output_dir) return;
+    apiJson(`/api/projects/ai-check?${new URLSearchParams({ output_dir: config.output_dir })}`)
+      .then((d) => setAiReport(d.report || null))
+      .catch(() => {});
+  }, [config?.output_dir, version, job.finished_at, aiPanel]);
+
+  const aiByFile = useMemo(() => {
+    const map = new Map();
+    for (const it of (aiReport?.items || [])) {
+      if (it.pair_name === pairName) map.set(it.filename, it);
+    }
+    return map;
+  }, [aiReport, pairName]);
 
   const odd = useMemo(() => oddTiming(records || []), [records]);
   const shown = useMemo(() => {
     let list = (records || []).filter((r) => r.status !== "align_failed");
     if (filter === "ghost") list = list.filter((r) => (r.qc?.ghost_score || 0) >= 0.12);
     else if (filter === "different") list = list.filter((r) => r.qc?.different_content || r.qc?.misplaced);
+    else if (filter === "ai") list = list.filter((r) => aiByFile.get(r.filename)?.flagged);
     else if (filter === "odd") list = list.filter((r) => odd.has(r.filename));
     else if (filter !== "all") list = list.filter((r) => r.status === filter);
     if (sort === "match") list = [...list].sort((a, b) => (a.align?.ncc_after || 0) - (b.align?.ncc_after || 0));
     if (sort === "ghost") list = [...list].sort((a, b) => (b.qc?.ghost_score || 0) - (a.qc?.ghost_score || 0));
     return list;
-  }, [records, odd, filter, sort]);
+  }, [records, odd, aiByFile, filter, sort]);
 
   const at = Math.max(0, shown.findIndex((r) => r.filename === file));
   const rec = shown[at];
@@ -64,6 +82,8 @@ export default function ReviewView({ config, setConfig, target, setTarget, versi
   const all = (records || []).filter((r) => r.status !== "align_failed");
   const count = (s) => all.filter((r) => r.status === s).length;
   const different = all.filter((r) => r.qc?.different_content || r.qc?.misplaced).length;
+  const aiFlaggedHere = all.filter((r) => aiByFile.get(r.filename)?.flagged).length;
+  const aiFlaggedTotal = aiReport?.flagged || 0;
   const unchecked = all.some((r) => r.status === "kept" && (!r.qc?.content_score || r.qc?.misplaced_pct == null));
   const checking = job.running && job.job_type === "recheck";
 
@@ -176,6 +196,29 @@ export default function ReviewView({ config, setConfig, target, setTarget, versi
   const start = Math.max(0, Math.min(at - Math.floor(STRIP / 2), shown.length - STRIP));
   const ghost = rec?.qc?.ghost_score || 0;
 
+  if (aiPanel) {
+    return (
+      <div className="page-in">
+        <div className="row between wrap">
+          <button className="btn" onClick={() => setAiPanel(false)}><ChevronLeft size={16} /> Back to frame review</button>
+          <span className="dim small">Advisory AI visual check (runs standalone here or at the end of a full pipeline)</span>
+        </div>
+        <AiCheckView
+          config={config}
+          setConfig={setConfig}
+          summary={summary}
+          job={job}
+          version={version}
+          onStartAiCheck={onStartAiCheck}
+          onCancel={onCancel}
+          onOpenFrame={(pn, fn) => { setTarget({ pairName: pn, filename: fn }); setFile(fn); setAiPanel(false); }}
+          onCounts={onCounts}
+          notify={notify}
+        />
+      </div>
+    );
+  }
+
   return (
     <div className="page-in">
       <div className="row between wrap">
@@ -185,10 +228,13 @@ export default function ReviewView({ config, setConfig, target, setTarget, versi
             label="Show"
             value={filter}
             onChange={(f) => { setFilter(f); setTest(null); }}
-            options={[["all", `All ${all.length}`], ["kept", `Kept ${count("kept")}`], ["quarantined", `Quarantined ${count("quarantined")}`], ["ghost", "Ghosting"], ...(different ? [["different", `Doesn't match ${different}`]] : []), ...(odd.size ? [["odd", `Odd timing ${odd.size}`]] : [])]}
+            options={[["all", `All ${all.length}`], ["kept", `Kept ${count("kept")}`], ["quarantined", `Quarantined ${count("quarantined")}`], ["ghost", "Ghosting"], ...(different ? [["different", `Doesn't match ${different}`]] : []), ...(aiFlaggedHere ? [["ai", `AI flagged ${aiFlaggedHere}`]] : []), ...(odd.size ? [["odd", `Odd timing ${odd.size}`]] : [])]}
           />
         </div>
         <div className="row wrap">
+          <button className="btn" onClick={() => setAiPanel(true)} title="Configure or run an advisory local vision-model check on this project">
+            <Sparkles size={15} /> AI check{aiFlaggedTotal ? ` (${aiFlaggedTotal} flagged)` : ""}
+          </button>
           {checking ? (
             <button className="btn stop" onClick={onCancel}><Square size={13} fill="currentColor" /> Stop checking, {Math.round(job.progress * 100)}%</button>
           ) : unchecked && (
@@ -257,6 +303,14 @@ export default function ReviewView({ config, setConfig, target, setTarget, versi
                 {odd.has(rec.filename) && <><dt>Timing</dt><dd style={{ color: "var(--orange-ink)" }}>Differs from nearby frames. Check that LR and HR show the same moment.</dd></>}
                 {rec.rebuilt && <><dt>Note</dt><dd>The list of frames was damaged and rebuilt, so the measurements are gone.</dd></>}
                 {rec.qc?.reasons?.length > 0 && <><dt>Flagged for</dt><dd style={{ color: "var(--orange-ink)" }}>{rec.qc.reasons.map((x) => REASONS[x] || x).join(", ")}</dd></>}
+                {aiByFile.get(rec.filename) && (
+                  <>
+                    <dt>AI check</dt>
+                    <dd style={{ color: aiByFile.get(rec.filename).flagged ? "var(--orange-ink)" : "var(--green-ink)" }}>
+                      {aiByFile.get(rec.filename).verdict} ({Math.round((aiByFile.get(rec.filename).confidence || 0) * 100)}%) — {aiByFile.get(rec.filename).reason}
+                    </dd>
+                  </>
+                )}
               </dl>
               <p className="dim small" style={{ marginTop: 16 }}>Arrow keys step through frames, Q quarantines or restores, F flickers.</p>
             </section>

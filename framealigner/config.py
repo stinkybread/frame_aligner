@@ -142,6 +142,7 @@ class QCConfig(BaseModel):
     enable_content_check: bool = True     # LR and HR must show the same thing everywhere
 
     enable_lineup_check: bool = True      # every part of the picture must line up, not just most of it
+    enable_ai_check: bool = False         # optional advisory local VLM check during full pipeline runs
 
     # Alignment artifact QC
     enable_artifact_qc: bool = True

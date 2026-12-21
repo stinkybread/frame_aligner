@@ -156,15 +156,30 @@ def unload_ollama_model(endpoint: str, model: str) -> None:
 # RISK-STRATIFIED SAMPLING & COMPOSITE INSPECTION IMAGE
 # ============================================================================
 
+def _num(val, default: float) -> float:
+    if isinstance(val, (int, float)) and not isinstance(val, bool):
+        return float(val)
+    return default
+
+
 def _risk_score(rec: dict) -> float:
     """Higher score = more borderline kept frame (more valuable for VLM audit)."""
-    align = rec.get("align") or {}
-    qc = rec.get("qc") or {}
-    ncc = float(align.get("ncc_after") if align.get("ncc_after") is not None else 0.95)
-    ghost = float(qc.get("ghost_score") or 0.0)
-    misplaced = float(qc.get("misplaced_pct") or 0.0)
-    content = float(qc.get("content_score") if qc.get("content_score") is not None else 0.95)
-    return (1.0 - ncc) * 2.5 + ghost * 3.0 + misplaced * 0.12 + (1.0 - content) * 2.0
+    align = rec.get("align") if isinstance(rec.get("align"), dict) else {}
+    qc = rec.get("qc") if isinstance(rec.get("qc"), dict) else {}
+    ncc = _num(align.get("ncc_after"), 0.95)
+    ghost = _num(qc.get("ghost_score"), 0.0)
+    misplaced = _num(qc.get("misplaced_pct"), 0.0)
+    # In real QC records, content_score is a dict: {"moved", "far_off", "only_lr", "only_hr", "density"}
+    cs = qc.get("content_score")
+    if isinstance(cs, dict):
+        content_risk = (
+            _num(cs.get("moved"), 0.0) * 0.4
+            + _num(cs.get("far_off"), 0.0) * 0.03
+            + _num(cs.get("density"), 0.0) * 0.05
+        )
+    else:
+        content_risk = (1.0 - _num(cs, 0.95)) * 2.0
+    return (1.0 - ncc) * 2.5 + ghost * 3.0 + misplaced * 0.12 + content_risk
 
 
 def select_ai_sample(

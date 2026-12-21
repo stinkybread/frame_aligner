@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from "react";
-import { CheckCircle2, Play, ShieldAlert, Sparkles, Square } from "lucide-react";
+import { CheckCircle2, ShieldAlert, Sparkles, Square } from "lucide-react";
 import { alignedPreviewUrl, apiJson, plural } from "../api";
+import { patchSection } from "../settings";
 import { Field, NumberInput, Select } from "./fields";
 
 const VERDICT_LABELS = {
@@ -13,7 +14,7 @@ const VERDICT_LABELS = {
   unsure: "Unsure",
 };
 
-export default function AiCheckView({ config, summary, job, version, onStartAiCheck, onCancel, onOpenFrame, onCounts, notify }) {
+export default function AiCheckView({ config, setConfig, summary, job, version, onStartAiCheck, onCancel, onOpenFrame, onCounts, notify }) {
   const [settings, setSettings] = useState(null);
   const [report, setReport] = useState(null);
   const [testing, setTesting] = useState(false);
@@ -100,6 +101,22 @@ export default function AiCheckView({ config, summary, job, version, onStartAiCh
           <div className="notice soft small">
             Runs locally on your own PC and <strong>advises only</strong> — it never quarantines frames on its own. Queues after alignment so it doesn't fight RAFT for graphics memory.
           </div>
+
+          {setConfig && (
+            <label className="toggle" style={{ padding: "6px 0" }}>
+              <span>
+                <strong>Run automatically in full pipeline</strong>
+                <small>Adds an advisory AI check as the last step of Full pipeline for this project (skipped if no model is set).</small>
+              </span>
+              <input
+                type="checkbox"
+                role="switch"
+                className="switch"
+                checked={Boolean(config.qc?.enable_ai_check)}
+                onChange={(e) => setConfig(patchSection("qc", { enable_ai_check: e.target.checked }))}
+              />
+            </label>
+          )}
 
           {settings && (
             <div className="stack" style={{ gap: 12 }}>
