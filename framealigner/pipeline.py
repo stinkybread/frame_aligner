@@ -161,11 +161,14 @@ def run_align_for_pair(
     finish = pair.lr_end if pair.lr_end is not None else lr_info.duration
     lr_from, done_share, index_offset = pair.lr_start, 0.0, 0
     earlier = ws.load_records(pair.name) if resume else []
+    initial_hashes: List[int] = []
     if earlier:
         last = max(float(r.get("t_lr") or 0.0) for r in earlier)
-        lr_from = max(begin, last + max(0.05, cfg.sampling.min_scene_gap_sec))
+        step_gap = cfg.sampling.interval_sec if cfg.sampling.mode == "interval" else cfg.sampling.min_scene_gap_sec
+        lr_from = max(begin, last + max(0.05, step_gap))
         done_share = min(1.0, max(0.0, (lr_from - begin) / max(1e-6, finish - begin)))
         index_offset = max((_frame_number(r.get("filename", "")) for r in earlier), default=0)
+        initial_hashes = [int(r["phash"]) for r in earlier if r.get("phash") is not None]
         for r in earlier:
             counts["matched"] += 1
             counts["aligned"] += r.get("status") != "align_failed"
@@ -199,6 +202,7 @@ def run_align_for_pair(
             hr_start=pair.hr_start, hr_end=pair.hr_end,
             cancel_check=cancel_check,
             progress_cb=_samp_progress,
+            initial_hashes=initial_hashes or None,
         ):
             if cancel_check and cancel_check():
                 break
@@ -251,6 +255,7 @@ def _process_frame(ws: ProjectWorkspace, pair: VideoPairSpec, cfg: PipelineConfi
         "offset": round(matched.t_hr - matched.t_lr, 3),
         "match_ncc": round(matched.coarse_ncc, 4),
         "blend_gain": round(matched.blend_gain, 3),
+        "phash": int(getattr(matched, "phash", 0)),
         "align": al.metrics_dict(),
         "qc": None,
         "color": {},

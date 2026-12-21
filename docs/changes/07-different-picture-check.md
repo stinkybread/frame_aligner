@@ -1,6 +1,7 @@
 # 07 Different picture check
 
 20 December 2026. Reported on `02_00001.png`, the title card: the sleeping figure's arm was in another place on HR.
+**Owner:** Claude (with Vaibhav Bhat)
 
 ## What was wrong
 

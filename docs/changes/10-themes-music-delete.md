@@ -1,6 +1,7 @@
 # 10 Themes, music and deleting
 
 21 December 2026
+**Owner:** Claude (with Vaibhav Bhat)
 
 ## Themes
 

@@ -1,6 +1,7 @@
 # 05 Review fixes
 
 20 December 2026. Fixes everything in the [code review](../code-review-2026-12-20.md), plus what a comparison with SRDC9 turned up.
+**Owner:** Claude (with Vaibhav Bhat)
 
 ## What you'll notice
 

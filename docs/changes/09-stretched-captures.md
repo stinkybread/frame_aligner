@@ -1,6 +1,7 @@
 # 09 Stretched captures
 
 21 December 2026
+**Owner:** Claude (with Vaibhav Bhat)
 
 In Angel Cop, `ac01_00029.png` was kept although the hand on the left didn't line up.
 

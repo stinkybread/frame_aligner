@@ -297,3 +297,44 @@ def test_queue_over_the_api(show, client):
     assert item["state"] == "done" and item["outcome"]["failed"] == ["ep02"] and item["outcome"]["kept"] > 0
     assert client.post("/api/queue/shutdown", json={"on": True}).json()["shutdown"]["armed"]
     assert client.post("/api/queue/clear-finished").json()["items"] == []
+
+
+def test_resumed_eta_uses_delta_progress(q):
+    q.add("/p/A", "A", "pipeline")
+    q.items[0]["resume"] = True
+    q._resume_p0 = 0.80
+    q.runner.state.update(started_at=time.time() - 100.0, progress=0.85, paused_total=0.0)
+    # Moved 0.05 in 100s -> 0.15 left should be ~300s (not 100 * 0.15 / 0.85 = 18s)
+    est = q.estimate()["current"]
+    assert est is not None and 270 <= est <= 330
+
+
+def test_expired_shutdown_clears_automatically(q):
+    q.shutdown_at = time.time() - 30.0
+    snap = q.snapshot()
+    assert snap["shutdown"]["at"] is None
+    q.add("/p/A", "A", "pipeline")
+    wait(lambda: states(q)[0] == ("A", "running"))
+    q.jobs.gate["A"].set()
+    wait(lambda: states(q)[0] == ("A", "done"))
+
+
+def test_interval_mode_resume_respects_interval_sec(show, client):
+    ws, cfg = show
+    cfg.pairs = [p for p in cfg.pairs if p.name == "ep01"]
+    cfg.sampling.mode = "interval"
+    cfg.sampling.interval_sec = 2.0
+    cfg.sampling.min_scene_gap_sec = 0.2
+    ws.save_config(cfg)
+    pair = cfg.pairs[0]
+    run_align_for_pair(ws, pair, cfg)
+    full_recs = ws.load_records("ep01")
+    assert len(full_recs) >= 4
+    # Keep first 2 records and resume; next frame must be at least ~interval_sec later
+    first_two = full_recs[:2]
+    ws.update_records("ep01", lambda recs: recs.__setitem__(slice(None), list(first_two)))
+    run_align_for_pair(ws, pair, cfg, resume=True)
+    resumed = ws.load_records("ep01")
+    assert len(resumed) > 2
+    assert resumed[2]["t_lr"] - first_two[-1]["t_lr"] >= 1.9
+    assert all("phash" in r for r in resumed)

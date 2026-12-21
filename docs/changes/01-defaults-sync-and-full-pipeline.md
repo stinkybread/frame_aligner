@@ -1,6 +1,7 @@
 # 01 Defaults, sync and full pipeline
 
 20 December 2026
+**Owner:** Claude (with Vaibhav Bhat)
 
 | You asked for | What happens now |
 |---|---|

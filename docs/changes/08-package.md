@@ -1,6 +1,7 @@
 # 08 A package for other PCs
 
 20 December 2026
+**Owner:** Claude (with Vaibhav Bhat)
 
 `packages/FrameAligner-1.0.0-windows.zip` lets someone try FrameAligner on 64-bit Windows 10 or 11 without installing anything first.
 

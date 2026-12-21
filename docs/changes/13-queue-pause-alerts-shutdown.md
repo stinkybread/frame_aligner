@@ -1,6 +1,7 @@
 # 13 Queue, pause, time left, alerts and shutdown
 
 21 December 2026, version 1.2.0. This is step 1 of the [plan for 1.2 to 1.6](../plan-1.2.md).
+**Owner:** Claude (with Vaibhav Bhat)
 
 ## One queue for every project
 

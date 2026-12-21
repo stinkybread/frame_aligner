@@ -73,9 +73,15 @@ The tests make their own small videos. To also check one of your real pairs, set
   - Degradation-preserving **Coupled Monotonic Tone-Curve + Ridge 3×3 Matrix** grade solver (`LR_HRColor`, `HR_LRColor`) plus Lab Mean-Std, Lab PDF, Histogram, and Reinhard.
   - Multi-metric Pareto sharpness/cleanliness ranking, Sharpness-NMS & Uniform Grid paired tiling, held-out `VAL/` set picked for variety, and `manifest.json`.
 
-## Author
+## Author & Attribution
 
 Made by Vaibhav Bhat, [github.com/stinkybread](https://github.com/stinkybread).
+
+- **Original build (v1.0.0, from SRDC9):** Antigravity (Google DeepMind)
+- **Hardening, distortion modeling, UI redesign, packaging & queue (v1.0.1–v1.2.0):** Claude
+- **Queue polish, presets, summaries, phone watch/alerts, OP/ED repeat detection & AI visual check (v1.2.1–v1.6.0):** Antigravity (Google DeepMind)
+
+Full change history with per-release ownership is in [CHANGELOG.md](CHANGELOG.md).
 
 ## License
 

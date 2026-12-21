@@ -1,6 +1,7 @@
 # 06 Queue, music and animation
 
 20 December 2026, after the first full run on a movie.
+**Owner:** Claude (with Vaibhav Bhat)
 
 ## New page order
 

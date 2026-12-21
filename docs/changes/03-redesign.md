@@ -1,6 +1,7 @@
 # 03 Redesign
 
 20 December 2026
+**Owner:** Claude (with Vaibhav Bhat)
 
 The look follows the reference image: light background, soft glowing colour areas, large quiet numbers.
 

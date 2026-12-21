@@ -47,6 +47,7 @@ class MatchedFramePair:
     is_live_blended: bool
     lr_bgr: np.ndarray
     hr_bgr: np.ndarray
+    phash: int = 0
 
 
 @dataclass
@@ -384,6 +385,7 @@ def stream_matched_pairs(
     cancel_check: Optional[Callable[[], bool]] = None,
     progress_cb: Optional[Callable[[float, SamplingStats], None]] = None,
     take_first: bool = True,
+    initial_hashes: Optional[List[int]] = None,
 ) -> Iterator[Tuple[MatchedFramePair, SamplingStats]]:
     """
     Stream exact matched (LR, HR) BGR pairs in a single forward pass over LR,
@@ -399,8 +401,8 @@ def stream_matched_pairs(
     span = max(1.0, le - ls)
 
     stats = SamplingStats()
-    seen_hashes: List[np.uint64] = []
-    seen_hashes_arr = np.empty(0, dtype=np.uint64)
+    seen_hashes: List[np.uint64] = [np.uint64(h) for h in (initial_hashes or ())]
+    seen_hashes_arr = np.array(seen_hashes, dtype=np.uint64) if seen_hashes else np.empty(0, dtype=np.uint64)
 
     # Follows real matches, so a misplaced edit in the TimeMap cannot pull pairs apart
     clock = _ClockTracker()
@@ -473,8 +475,8 @@ def stream_matched_pairs(
                     continue
 
                 # 2. In-memory vectorized 64-bit DCT pHash deduplication
+                h_val = compute_phash(lr_y)
                 if cfg.phash_dedupe_threshold >= 0:
-                    h_val = compute_phash(lr_y)
                     if seen_hashes_arr.size > 0:
                         if int(hamming_distance_vec(h_val, seen_hashes_arr).min()) < cfg.phash_dedupe_threshold:
                             stats.dropped_duplicate += 1
@@ -569,6 +571,7 @@ def stream_matched_pairs(
                     is_live_blended=is_blended,
                     lr_bgr=lr_bgr,
                     hr_bgr=hr_bgr,
+                    phash=int(h_val),
                 )
                 if progress_cb:
                     progress_cb(min(1.0, (ft - ls) / span), stats)

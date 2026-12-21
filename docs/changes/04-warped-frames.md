@@ -1,6 +1,7 @@
 # 04 Warped frames
 
 20 December 2026. Reported on `09_00007.png` and `09_00011.png` in the Sherlock Hound project.
+**Owner:** Claude (with Vaibhav Bhat)
 
 ## What was wrong
 

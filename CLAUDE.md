@@ -1,6 +1,6 @@
 # Working on FrameAligner
 
-- **Log every change.** Add a page in `docs/changes`, a row at the top of `CHANGELOG.md`, and commit them with the code.
+- **Log every change with ownership.** Add a page in `docs/changes` with an `**Owner:**` line, a row at the top of `CHANGELOG.md` (with Version and Owner), and commit them with the code.
   Write them for someone who doesn't read code.
 - **Reproduce first, then fix, then add a test.** Run `python -m pytest tests` before committing.
 - The page in `web/src` is served from `web/dist`. After changing it: `cd web`, `npm install`, `npm run build`, and commit `dist` too.

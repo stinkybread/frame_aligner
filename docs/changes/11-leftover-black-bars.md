@@ -1,6 +1,7 @@
 # 11 Leftover black bars
 
 21 December 2026
+**Owner:** Claude (with Vaibhav Bhat)
 
 In GROBO, `1_00571.png` lined up perfectly but was set aside. Its LR had a black bar 4 pixels high at the top and 2 wide on the right, where HR showed picture.
 

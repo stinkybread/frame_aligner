@@ -89,6 +89,7 @@ class JobQueue:
         self.rates: dict = {}
         self.shutdown_armed = False      # never kept: off every time FrameAligner starts
         self.shutdown_at: Optional[float] = None
+        self._resume_p0: Optional[float] = None
         runner.listeners.append(self._on_event)
         runner.on_finished = self._on_finished
         self.load()
@@ -122,8 +123,14 @@ class JobQueue:
             except OSError:
                 traceback.print_exc()  # the queue still works for this session
 
+    def _expire_shutdown(self) -> None:
+        """Clear a stale countdown if Windows shutdown was cancelled outside FrameAligner."""
+        if self.shutdown_at is not None and time.time() > self.shutdown_at + 10.0:
+            self.shutdown_at = None
+
     def snapshot(self) -> dict:
         with self._lock:
+            self._expire_shutdown()
             return {
                 "items": [dict(i) for i in self.items],
                 "held": self.held,
@@ -267,6 +274,7 @@ class JobQueue:
         """Start the next waiting job, if nothing is running and nothing is holding the queue (or `force`)."""
         while True:
             with self._lock:
+                self._expire_shutdown()
                 if self.runner.is_running() or (self.held and not force) or self.shutdown_at:
                     return
                 item = next((i for i in self.items if i["state"] == "waiting"), None)
@@ -282,12 +290,19 @@ class JobQueue:
                     force = False  # only the job that was asked for jumps a held queue
                     continue
                 if self.runner.start(job_type, task, item["project_dir"], label=label, item_id=item["id"]):
+                    self._resume_p0 = None
                     item.update(state="running", started_at=time.time(), finished_at=None, outcome=None)
                     self.save()
                 return
 
     def _on_event(self, event: dict) -> None:
         """Remember which videos of a queued job are done, so it can carry on after a crash."""
+        if event.get("type") == "progress":
+            with self._lock:
+                item = self._find(self.runner.state.get("item_id"))
+                if item and item.get("resume") and self._resume_p0 is None:
+                    self._resume_p0 = float(event.get("progress") or 0.0)
+            return
         if event.get("type") != "pair_state":
             return
         with self._lock:
@@ -318,6 +333,7 @@ class JobQueue:
                 if item["state"] == "done" and not item.get("resume"):
                     self._learn(item)
                 item["resume"] = False
+                self._resume_p0 = None
                 if cancelled:
                     self.held = True  # Stop means stop, not "skip to the next one"
                 finished = [i for i in self.items if i["state"] in ("done", "failed", "stopped")]
@@ -364,8 +380,10 @@ class JobQueue:
         if st.get("running"):
             active = self.runner.active_seconds()
             p = float(st.get("progress") or 0.0)
-            by_progress = active * (1 - p) / p if p >= EARLY[0] and active >= EARLY[1] else None
             item = self._find(st.get("item_id"))
+            p0 = self._resume_p0 if (item and item.get("resume") and self._resume_p0 is not None) else 0.0
+            dp = p - p0
+            by_progress = active * (1 - p) / dp if dp >= EARLY[0] and active >= EARLY[1] else None
             expect = self._expected(item) if item and not item.get("resume") else None
             by_rate = max(0.0, expect - active) if expect is not None else None
             if by_progress is not None and by_rate is not None:
