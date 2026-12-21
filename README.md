@@ -40,7 +40,7 @@ Real captures almost never line up by frame number: clocks drift, PAL runs 4% fa
 
 Four themes are built in: **Pitch black** (default), **Dusk**, **Rose**, and **Sky**.
 
-![The Sky, Dusk and Pitch black themes](docs/images/themes.jpg)
+![The Pitch black, Dusk, Sky and Rose themes](docs/images/themes.jpg)
 
 ## Quick Start
 ```bash
