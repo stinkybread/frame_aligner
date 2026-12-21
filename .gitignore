@@ -9,3 +9,6 @@ backups/
 # Leftovers from interrupted saves
 *.tmp
 packages/
+
+# Files the Claude desktop app saves into this folder
+Claude outputs/

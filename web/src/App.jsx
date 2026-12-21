@@ -5,6 +5,7 @@ import { matchPreset } from "./settings";
 import { useMusic } from "./useMusic";
 import DeleteProject from "./components/DeleteProject";
 import ThemePicker from "./components/ThemePicker";
+import About from "./components/About";
 import Logo from "./components/Logo";
 import HomeView from "./components/HomeView";
 import VideosView from "./components/VideosView";
@@ -338,6 +339,7 @@ export default function App() {
             Music <input type="checkbox" role="switch" className="switch" checked={music.on} onChange={music.toggle} />
           </label>
           <ThemePicker />
+          <About />
         </div>
       </header>
 
