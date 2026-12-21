@@ -74,9 +74,11 @@ def private_registry(tmp_path, monkeypatch):
     monkeypatch.delenv("FRAMEALIGNER_HOST", raising=False)
     # Nor the real queue
     from framealigner import presets as _presets
-    from server import jobqueue
+    from server import jobqueue, remote as _remote
     from server.api import queue
     monkeypatch.setattr(_presets, "PRESETS_FILE", tmp_path / "presets.json")
+    monkeypatch.setattr(_remote, "REMOTE_FILE", tmp_path / "remote.json")
+    _remote.remote_manager.load()
     monkeypatch.setattr(jobqueue, "QUEUE_FILE", tmp_path / "queue.json")
     queue.load()
 

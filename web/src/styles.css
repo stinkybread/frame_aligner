@@ -298,3 +298,13 @@ details[open] > summary svg { transform: rotate(180deg); }
 /* Run summary & presets */
 .summary-img { width: 100%; max-width: 960px; height: auto; border-radius: var(--r-md); display: block; border: 1px solid var(--line); }
 .preset-bar { background: var(--surface); border-radius: var(--r-md); padding: 14px 16px; margin-bottom: 12px; }
+
+/* Remote watch & alerts */
+.remote-modal { width: min(560px, 100%); }
+.remote-section { background: var(--canvas); border-radius: var(--r-md); padding: 14px 16px; }
+.qr-box { display: flex; gap: 16px; align-items: center; margin-top: 12px; flex-wrap: wrap; }
+.qr-svg { width: 148px; height: 148px; border-radius: 12px; overflow: hidden; flex-shrink: 0; border: 1px solid var(--line); }
+.qr-svg svg { width: 100%; height: 100%; display: block; }
+.pair-code { font-size: 22px; letter-spacing: 0.14em; }
+.pair-input { font-size: 26px; letter-spacing: 0.25em; text-align: center; height: 52px; }
+.remote-shell { max-width: 560px; margin: 0 auto; padding: 16px 14px 36px; min-height: 100%; }

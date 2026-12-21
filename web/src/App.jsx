@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { ChevronDown, SlidersHorizontal } from "lucide-react";
+import { ChevronDown, SlidersHorizontal, Smartphone } from "lucide-react";
 import { apiJson, leftOver, plural, samePath } from "./api";
 import { matchPreset } from "./settings";
 import { useMusic } from "./useMusic";
@@ -7,6 +7,8 @@ import { chime } from "./music";
 import { queueApi } from "./queue";
 import { QueueBanners } from "./components/QueueParts";
 import DeleteProject from "./components/DeleteProject";
+import RemoteModal from "./components/RemoteModal";
+import RemoteView from "./components/RemoteView";
 import ThemePicker from "./components/ThemePicker";
 import About from "./components/About";
 import Logo from "./components/Logo";
@@ -53,6 +55,8 @@ export default function App() {
   const [logs, setLogs] = useState([]);
   const [lastExport, setLastExport] = useState(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [remoteOpen, setRemoteOpen] = useState(false);
+  const [remoteMode, setRemoteMode] = useState(null); // null | { is_remote, paired }
   const [toast, setToast] = useState(null);
   const [deleting, setDeleting] = useState(null); // the project being asked about
   const [listVersion, setListVersion] = useState(0);
@@ -116,21 +120,35 @@ export default function App() {
     if (data.notice) notify(data.notice, { error: true });
   };
 
-  // First load. A refresh comes back to the project and page you were on.
+  // First load. Detect if this is a phone/tablet on LAN first; otherwise restore PC session.
   useEffect(() => {
-    apiJson("/api/health").then(setHealth).catch(() => {});
-    apiJson("/api/presets").then(setPresets).catch(() => {});
-    const last = readSession();
-    if (!last?.dir) return;
-    (async () => {
-      try {
-        const { projects } = await apiJson("/api/projects");
-        if (projects.some((p) => samePath(p.path, last.dir))) {
-          openProject(await apiJson("/api/project/load", { method: "POST", body: JSON.stringify({ path: last.dir }) }), last.view);
+    apiJson("/api/remote/status")
+      .then((st) => {
+        setRemoteMode(st);
+        if (st.is_remote) {
+          setBooting(false);
+          return;
         }
-      } catch {}
-      setBooting(false);
-    })();
+        apiJson("/api/health").then(setHealth).catch(() => {});
+        apiJson("/api/presets").then(setPresets).catch(() => {});
+        const last = readSession();
+        if (!last?.dir) return;
+        (async () => {
+          try {
+            const { projects } = await apiJson("/api/projects");
+            if (projects.some((p) => samePath(p.path, last.dir))) {
+              openProject(await apiJson("/api/project/load", { method: "POST", body: JSON.stringify({ path: last.dir }) }), last.view);
+            }
+          } catch {}
+          setBooting(false);
+        })();
+      })
+      .catch(() => {
+        setRemoteMode({ is_remote: false, paired: true });
+        apiJson("/api/health").then(setHealth).catch(() => {});
+        apiJson("/api/presets").then(setPresets).catch(() => {});
+        setBooting(false);
+      });
   }, []);
 
   useEffect(() => {
@@ -351,6 +369,10 @@ export default function App() {
   const home = view === "home" || !config;
   const shared = { config, setConfig, job, summary, notify, onGo: go, version };
 
+  if (remoteMode?.is_remote) {
+    return <RemoteView initialPaired={Boolean(remoteMode.paired)} />;
+  }
+
   return (
     <div className="app">
       <header className="topbar">
@@ -381,6 +403,7 @@ export default function App() {
           <label className="btn music" title="Plays while something runs">
             Music <input type="checkbox" role="switch" className="switch" checked={music.on} onChange={music.toggle} />
           </label>
+          <button className="btn" onClick={() => setRemoteOpen(true)} title="Watch from your phone, Discord and Telegram"><Smartphone size={16} /> Phone &amp; alerts</button>
           <ThemePicker />
           <About />
         </div>
@@ -454,6 +477,8 @@ export default function App() {
       )}
 
       {deleting && <DeleteProject project={deleting} onClose={() => setDeleting(null)} onDeleted={deleted} notify={notify} />}
+
+      {remoteOpen && <RemoteModal onClose={() => setRemoteOpen(false)} notify={notify} />}
 
       {toast && (
         <div key={toast.key} className={`toast ${toast.error ? "error" : ""}`} role={toast.error ? "alert" : "status"}>

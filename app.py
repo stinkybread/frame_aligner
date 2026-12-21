@@ -50,15 +50,19 @@ def open_when_ready(url: str, host: str, port: int) -> None:
 
 
 def main():
+    from server.remote import detect_lan_ip, read_allow_remote_flag
+
     parser = argparse.ArgumentParser(description="Start FrameAligner")
-    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--host", default=None)
     parser.add_argument("--port", type=int, default=None, help=f"default: {PORT}, or the next free one")
     parser.add_argument("--no-browser", action="store_true")
     args = parser.parse_args()
 
+    host = args.host if args.host is not None else ("0.0.0.0" if read_allow_remote_flag() else "127.0.0.1")
+
     # The server only answers on this address; see server/access.py
-    os.environ["FRAMEALIGNER_HOST"] = args.host
-    shown = "127.0.0.1" if args.host in ("0.0.0.0", "::") else args.host
+    os.environ["FRAMEALIGNER_HOST"] = host
+    shown = "127.0.0.1" if host in ("0.0.0.0", "::") else host
 
     port = args.port
     if port is None:
@@ -67,13 +71,15 @@ def main():
             if not args.no_browser:
                 webbrowser.open(f"http://{shown}:{PORT}")
             return
-        port = next((p for p in range(PORT, PORT + 20) if is_free(args.host, p)), PORT)
+        port = next((p for p in range(PORT, PORT + 20) if is_free(host, p)), PORT)
 
+    os.environ["FRAMEALIGNER_PORT"] = str(port)
     url = f"http://{shown}:{port}"
-    print(f"\n  FrameAligner is running at {url}\n  Keep this window open while you use it. Close it to stop.\n", flush=True)
+    extra = f"  Watch from your phone at http://{detect_lan_ip()}:{port}\n" if host in ("0.0.0.0", "::") else ""
+    print(f"\n  FrameAligner is running at {url}\n{extra}  Keep this window open while you use it. Close it to stop.\n", flush=True)
     if not args.no_browser:
         threading.Thread(target=open_when_ready, args=(url, shown, port), daemon=True).start()
-    uvicorn.run("server.api:app", host=args.host, port=port, log_level="warning")
+    uvicorn.run("server.api:app", host=host, port=port, log_level="warning")
 
 
 if __name__ == "__main__":

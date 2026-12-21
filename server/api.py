@@ -21,7 +21,7 @@ from typing import Callable, List, Literal, Optional
 import av
 import cv2
 import numpy as np
-from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
@@ -68,8 +68,11 @@ from framealigner.workspace import (
     scan_video_folders,
 )
 
-from .access import LocalOnly
+from .access import LocalOnly, extract_remote_token, is_loopback_client
 from .jobqueue import JobQueue
+from .messengers import detect_telegram_chat, send_discord, send_telegram
+from .qr import qr_svg
+from .remote import PAIR_COOKIE, detect_lan_ip, remote_manager
 from .runner import JobRunner
 
 
@@ -196,6 +199,24 @@ class SetCoverRequest(BaseModel):
     output_dir: str
     pair_name: str
     filename: str
+
+
+class RemotePairRequest(BaseModel):
+    code: str
+    device_name: str = "Phone"
+
+
+class RemoteSettingsRequest(BaseModel):
+    allow_remote: Optional[bool] = None
+    discord_webhook: Optional[str] = None
+    discord_enabled: Optional[bool] = None
+    telegram_token: Optional[str] = None
+    telegram_chat_id: Optional[str] = None
+    telegram_enabled: Optional[bool] = None
+
+
+class TelegramDetectRequest(BaseModel):
+    token: str
 
 
 # ============================================================================
@@ -912,6 +933,109 @@ def queue_shutdown(req: SwitchRequest):
 @app.post("/api/shutdown/cancel")
 def cancel_pending_shutdown():
     return {"cancelled": queue.cancel_shutdown()}
+
+
+# ============================================================================
+# REMOTE WATCH & CONTROL (PHONE / LAN) + DISCORD & TELEGRAM
+# ============================================================================
+
+def _network_listening() -> bool:
+    served = os.environ.get("FRAMEALIGNER_HOST", "127.0.0.1").lower()
+    return served in ("0.0.0.0", "::")
+
+
+@app.get("/api/remote/status")
+def api_remote_status(request: Request):
+    is_remote = not is_loopback_client(request.scope)
+    headers = {k.lower(): v for k, v in request.headers.items()}
+    tok = extract_remote_token(headers)
+    paired = (not is_remote) or remote_manager.is_valid_token(tok)
+    return {
+        "is_remote": is_remote,
+        "paired": paired,
+        "network_listening": _network_listening(),
+        "allow_remote": remote_manager.allow_remote,
+    }
+
+
+@app.post("/api/remote/pair")
+def api_remote_pair(req: RemotePairRequest):
+    tok = remote_manager.pair_with_code(req.code, req.device_name)
+    if not tok:
+        raise HTTPException(status_code=401, detail="That code didn't match or has expired. Check the 6-digit code on your PC.")
+    resp = JSONResponse({"paired": True})
+    resp.set_cookie(
+        key=PAIR_COOKIE,
+        value=tok,
+        max_age=60 * 60 * 24 * 30,
+        httponly=True,
+        samesite="strict",
+        path="/",
+    )
+    return resp
+
+
+@app.get("/api/remote/settings")
+def api_get_remote_settings(request: Request):
+    settings = remote_manager.get_settings()
+    port = os.environ.get("FRAMEALIGNER_PORT") or str(request.url.port or 8765)
+    lan_ip = detect_lan_ip()
+    phone_url = f"http://{lan_ip}:{port}/"
+    code_info = remote_manager.current_code()
+    return {
+        **settings,
+        "network_listening": _network_listening(),
+        "phone_url": phone_url,
+        "qr_svg": qr_svg(phone_url),
+        "pairing": code_info,
+    }
+
+
+@app.post("/api/remote/settings")
+def api_save_remote_settings(req: RemoteSettingsRequest, request: Request):
+    patch = {k: v for k, v in req.model_dump().items() if v is not None}
+    remote_manager.update_settings(patch)
+    return api_get_remote_settings(request)
+
+
+@app.post("/api/remote/code")
+def api_rotate_remote_code():
+    return remote_manager.current_code(force_new=True)
+
+
+@app.post("/api/remote/revoke")
+def api_revoke_remote_devices():
+    return {"revoked": remote_manager.revoke_all()}
+
+
+@app.post("/api/remote/test-discord")
+def api_test_discord(req: Optional[RemoteSettingsRequest] = None):
+    cfg = remote_manager.get_settings()
+    webhook = (req.discord_webhook if req and req.discord_webhook is not None else cfg["discord_webhook"]).strip()
+    ok, detail = send_discord(webhook, "FrameAligner", "FrameAligner can reach you.")
+    if not ok:
+        raise HTTPException(status_code=400, detail=detail)
+    return {"ok": True}
+
+
+@app.post("/api/remote/telegram-detect")
+def api_telegram_detect(req: TelegramDetectRequest):
+    cid, info = detect_telegram_chat(req.token)
+    if not cid:
+        raise HTTPException(status_code=400, detail=info)
+    remote_manager.update_settings({"telegram_token": req.token.strip(), "telegram_chat_id": cid})
+    return {"chat_id": cid, "who": info}
+
+
+@app.post("/api/remote/test-telegram")
+def api_test_telegram(req: Optional[RemoteSettingsRequest] = None):
+    cfg = remote_manager.get_settings()
+    token = (req.telegram_token if req and req.telegram_token is not None else cfg["telegram_token"]).strip()
+    chat_id = (req.telegram_chat_id if req and req.telegram_chat_id is not None else cfg["telegram_chat_id"]).strip()
+    ok, detail = send_telegram(token, chat_id, "FrameAligner", "FrameAligner can reach you.")
+    if not ok:
+        raise HTTPException(status_code=400, detail=detail)
+    return {"ok": True}
 
 
 # ============================================================================

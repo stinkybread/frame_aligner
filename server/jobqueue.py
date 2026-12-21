@@ -20,7 +20,7 @@ from framealigner.summary import write_run_summary
 from framealigner.utils import write_json
 from framealigner.workspace import ProjectWorkspace, norm_path_key
 
-from . import notify
+from . import messengers, notify
 
 QUEUE_FILE = Path.home() / ".framealigner_queue.json"
 KINDS = {"pipeline": "Full pipeline", "align": "Align only", "export": "Export"}
@@ -91,6 +91,7 @@ class JobQueue:
         self.shutdown_armed = False      # never kept: off every time FrameAligner starts
         self.shutdown_at: Optional[float] = None
         self._resume_p0: Optional[float] = None
+        self._last_alert_thread: Optional[threading.Thread] = None
         runner.listeners.append(self._on_event)
         runner.on_finished = self._on_finished
         self.load()
@@ -358,6 +359,9 @@ class JobQueue:
             nothing_left = not any(i["state"] in ("waiting", "interrupted") for i in self.items)
             end_of_queue = bool(item) and item["state"] != "stopped" and idle and nothing_left
         if end_of_queue and self.shutdown_armed:
+            # Give external Discord/Telegram alerts a few seconds to send before Windows shuts down
+            if self._last_alert_thread is not None:
+                self._last_alert_thread.join(timeout=5.0)
             self._begin_shutdown()
         self.publish()
 
@@ -426,13 +430,19 @@ class JobQueue:
         body = describe(item) + (f" {_plural(more, 'job')} still in the queue." if more else "")
         if not more and item["state"] != "failed":
             body = f"{name} was last: {body[0].lower()}{body[1:]}"
-        self.alert(title, body, tone)
+        summary_png = Path(item["project_dir"]) / "summary.png" if item.get("project_dir") else None
+        if summary_png and not summary_png.is_file():
+            summary_png = None
+        self.alert(title, body, tone, image_path=summary_png)
 
-    def alert(self, title: str, body: str, tone: str = "ok", force: bool = False) -> None:
+    def alert(self, title: str, body: str, tone: str = "ok", force: bool = False, image_path: Optional[Path] = None) -> None:
         if not (self.alerts or force):
             return
         self.runner.broadcast({"type": "alert", "title": title, "body": body, "tone": tone, "ts": time.time()})
         notify.windows_notification(f"FrameAligner: {title}", body)
+        t = messengers.dispatch_external_alerts(title, body, image_path=image_path)
+        if t is not None:
+            self._last_alert_thread = t
 
     # ---------------------------------------------------------------- shutting down
 
