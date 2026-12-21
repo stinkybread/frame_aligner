@@ -806,7 +806,12 @@ def _pipeline_task(ws, cfg, targets, export_root: Path, done=(), resume_id=None)
             try:
                 def _ai_pcb(msg: str, frac: float):
                     ai_emit({"type": "progress", "stage": "ai_check", "message": msg, "progress": round(frac, 3)})
-                rep = run_ai_check_for_project(ws, aligned_pairs, progress_cb=_ai_pcb, cancel_check=is_cancelled)
+
+                def _ai_icb(entry: dict, stats: dict):
+                    emit({"type": "ai_item", "item": entry, "stats": stats})
+                    emit({"type": "log", "message": f"AI check {entry['filename']}: {entry['verdict']} ({round((entry.get('confidence') or 0) * 100)}%) — {entry.get('reason') or ''}"})
+
+                rep = run_ai_check_for_project(ws, aligned_pairs, progress_cb=_ai_pcb, cancel_check=is_cancelled, item_cb=_ai_icb)
                 result["ai_check"] = rep
                 emit({"type": "ai_check_ready", "report": rep})
                 emit({"type": "log", "message": f"AI visual check: {rep['ok']}/{rep['checked']} passed, {rep['flagged']} flagged for review"})
@@ -829,7 +834,12 @@ def _ai_check_task(ws, cfg, ready):
     def _task(emit, is_cancelled):
         def _pcb(msg: str, frac: float):
             emit({"type": "progress", "stage": "ai_check", "message": msg, "progress": round(frac, 3)})
-        report = run_ai_check_for_project(ws, ready, progress_cb=_pcb, cancel_check=is_cancelled)
+
+        def _icb(entry: dict, stats: dict):
+            emit({"type": "ai_item", "item": entry, "stats": stats})
+            emit({"type": "log", "message": f"AI check {entry['filename']}: {entry['verdict']} ({round((entry.get('confidence') or 0) * 100)}%) — {entry.get('reason') or ''}"})
+
+        report = run_ai_check_for_project(ws, ready, progress_cb=_pcb, cancel_check=is_cancelled, item_cb=_icb)
         emit({"type": "ai_check_ready", "report": report})
         return report
     return _task

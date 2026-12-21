@@ -153,3 +153,59 @@ def test_ai_check_end_to_end_advisory_and_vram_handoff(make_project, client, mon
     assert len(ws.kept_records("ep1")) == 5
     updated = next(it for it in load_ai_report(ws)["items"] if it["filename"] == flagged_item["filename"])
     assert updated["resolution"] == "quarantined"
+
+
+def test_ai_check_live_item_callback_and_summary_samples(make_project, monkeypatch):
+    """v1.6.4: item_cb streams live counters & write_run_summary saves sample model notes."""
+    from framealigner.summary import write_run_summary
+
+    ws, cfg = make_project(videos=("ep1",), frames=5, scale=2, size=128)
+    monkeypatch.setattr(aicheck, "unload_raft_model", lambda: None)
+
+    n_chat = 0
+
+    def fake_http_json(url, payload=None, timeout=15.0):
+        nonlocal n_chat
+        if url.endswith("/api/generate"):
+            return {"done": True}
+        n_chat += 1
+        if n_chat == 2:
+            ans = {"verdict": "misaligned", "confidence": 0.88, "reason": "Subtle horizontal shift on background."}
+        else:
+            ans = {"verdict": "ok", "confidence": 0.97, "reason": f"Frame {n_chat} aligns cleanly."}
+        return {"message": {"content": json.dumps(ans)}}
+
+    monkeypatch.setattr(aicheck, "_http_json", fake_http_json)
+
+    streamed = []
+    settings = {
+        **aicheck.load_ai_settings(),
+        "provider": "ollama",
+        "endpoint": "http://127.0.0.1:11434",
+        "model": "qwen2.5vl:7b",
+        "sample_fraction": 0.2,
+        "min_per_video": 4,
+        "max_per_video": 5,
+    }
+    report = run_ai_check_for_project(
+        ws,
+        cfg.pairs,
+        settings=settings,
+        item_cb=lambda entry, stats: streamed.append((entry, dict(stats))),
+    )
+    assert report["checked"] == 4 and report["flagged"] == 1
+    assert len(streamed) == 4
+    assert [st["checked"] for _, st in streamed] == [1, 2, 3, 4]
+    assert streamed[-1][1] == {"checked": 4, "ok": 3, "flagged": 1, "errors": 0, "total": 4}
+
+    info = write_run_summary(ws, "ai_check", report, elapsed_sec=12.4)
+    assert info["ai_model"] == "qwen2.5vl:7b"
+    assert len(info["ai_samples"]) == 4
+    # Flagged item comes first, followed by ok items with model comments
+    assert info["ai_samples"][0]["flagged"] is True
+    assert "horizontal shift" in info["ai_samples"][0]["reason"]
+    assert any(not s["flagged"] and "aligns cleanly" in s["reason"] for s in info["ai_samples"])
+
+    md = (ws.root / "summary.md").read_text(encoding="utf-8")
+    assert "## Sample AI Check Notes" in md
+    assert "Subtle horizontal shift on background." in md

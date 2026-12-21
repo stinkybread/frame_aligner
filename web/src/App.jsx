@@ -53,6 +53,7 @@ export default function App() {
 
   const [rawJob, setRawJob] = useState(IDLE);
   const [frames, setFrames] = useState([]);
+  const [aiLive, setAiLive] = useState({ items: [], stats: null });
   const [logs, setLogs] = useState([]);
   const [lastExport, setLastExport] = useState(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -116,6 +117,7 @@ export default function App() {
     setSelectedId(data.config.pairs[0]?.id || "");
     setTarget({ pairName: "", filename: "" });
     setFrames([]);
+    setAiLive({ items: [], stats: null });
     setLastExport(null);
     setSaveState("saved");
     go(next);
@@ -220,6 +222,7 @@ export default function App() {
         case "job_started":
           jobDir.current = msg.state.output_dir;
           setRawJob({ ...IDLE, ...msg.state });
+          if (msg.job_type === "ai_check") setAiLive({ items: [], stats: null });
           break;
         case "progress":
           setRawJob((prev) => {
@@ -247,6 +250,22 @@ export default function App() {
         case "pair_item":
           setRawJob((prev) => mergePair(prev, msg.pair_id, pick(msg, ["counts"])));
           if (here() && msg.record) setFrames((prev) => [msg.record, ...prev].slice(0, 48));
+          break;
+        case "ai_item":
+          if (here() && msg.item) {
+            setAiLive((prev) => ({
+              items: [msg.item, ...prev.items].slice(0, 24),
+              stats: msg.stats || prev.stats,
+            }));
+          }
+          break;
+        case "ai_check_ready":
+          if (here() && msg.report) {
+            setAiLive((prev) => ({
+              items: prev.items.length ? prev.items : (msg.report.items || []).slice(0, 12),
+              stats: { checked: msg.report.checked, ok: msg.report.ok, flagged: msg.report.flagged, errors: msg.report.errors || 0, total: msg.report.checked },
+            }));
+          }
           break;
         case "sync_ready":
           if (here()) setSyncMap((prev) => ({ ...prev, [msg.pair_id]: msg.data }));
@@ -461,6 +480,7 @@ export default function App() {
           <RunView
             {...shared}
             frames={frames}
+            aiLive={aiLive}
             logs={logs}
             onRunPipeline={() => run("/api/jobs/pipeline")}
             onAlignOnly={() => run("/api/jobs/run")}

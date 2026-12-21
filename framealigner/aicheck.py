@@ -401,6 +401,7 @@ def run_ai_check_for_project(
     settings: Optional[dict] = None,
     progress_cb: Optional[Callable[[str, float], None]] = None,
     cancel_check: Optional[Callable[[], bool]] = None,
+    item_cb: Optional[Callable[[dict, dict], None]] = None,
 ) -> dict:
     """
     Run advisory VLM visual audit over sampled kept frames across `pairs`.
@@ -475,6 +476,16 @@ def run_ai_check_for_project(
             else:
                 pv["ok"] += 1
             pv["verdicts"][ans["verdict"]] = pv["verdicts"].get(ans["verdict"], 0) + 1
+            if item_cb:
+                ok_so_far = sum(1 for x in items if not x["flagged"])
+                fl_so_far = len(items) - ok_so_far
+                item_cb(entry, {
+                    "checked": len(items),
+                    "ok": ok_so_far,
+                    "flagged": fl_so_far,
+                    "errors": errors,
+                    "total": len(work),
+                })
     finally:
         if cfg.get("provider") == "ollama":
             unload_ollama_model(cfg.get("endpoint", ""), cfg.get("model", ""))

@@ -20,7 +20,7 @@ function Elapsed({ job }) {
   return <span className="num">{job.running ? `${text} so far` : `Took ${text}`}</span>;
 }
 
-export default function RunView({ config, job, summary, frames, logs, version, queue, anyJob, onRunPipeline, onAlignOnly, onCancel, onPause, onResume, onGo, onOpenFrame, notify }) {
+export default function RunView({ config, job, summary, frames, aiLive, logs, version, queue, anyJob, onRunPipeline, onAlignOnly, onCancel, onPause, onResume, onGo, onOpenFrame, notify }) {
   const log = useRef(null);
   const [runSummary, setRunSummary] = useState(null);
   useEffect(() => {
@@ -35,26 +35,31 @@ export default function RunView({ config, job, summary, frames, logs, version, q
   }, [config?.output_dir, version, job.finished_at]);
 
   const videos = config.pairs.filter((p) => p.enabled);
-  // Sync and export jobs have their own pages; this one is about aligning
-  const inRun = ["pipeline", "align"].includes(job.job_type);
+  const isAi = job.job_type === "ai_check";
+  const inRun = ["pipeline", "align", "ai_check"].includes(job.job_type);
   const running = job.running && inRun;
   const result = !job.running && inRun ? job.result : null;
   const cancelled = !job.running && inRun && job.message === "Cancelled";
   const finished = Boolean(result) && !cancelled;
-  const sum = totals(inRun ? job : {});
+  const sum = totals(inRun && !isAi ? job : {});
   const now = videos.find((p) => runStatus(p, job, inRun).now);
   const hasOld = Object.values(summary).some((s) => s.kept + s.quarantined > 0);
+  const aiStats = aiLive?.stats || (isAi && result ? { checked: result.checked || 0, ok: result.ok || 0, flagged: result.flagged || 0, errors: result.errors || 0, total: result.checked || 0 } : null);
 
   const title = running
-    ? job.stage === "export" ? "Exporting the dataset" : now ? `${runStatus(now, job, inRun).text} ${now.name}` : "Starting"
+    ? isAi ? "AI visual check" : job.stage === "ai_check" ? "AI visual check" : job.stage === "export" ? "Exporting the dataset" : now ? `${runStatus(now, job, inRun).text} ${now.name}` : "Starting"
     : job.error && inRun ? "The run stopped"
       : cancelled ? "Run cancelled"
-        : finished ? (result.export ? "Dataset ready" : "Alignment finished")
+        : finished ? (isAi ? "AI check finished" : result.export ? "Dataset ready" : "Alignment finished")
           : videos.length ? "Ready to run" : "No videos ticked";
-  const elsewhere = anyJob.running && !running; // another project, or a sync here: what you start waits its turn
+  const elsewhere = anyJob.running && !running;
+  const otherLabel = job.running
+    ? (job.job_type === "sync" ? "A sync" : job.job_type === "repeats" ? "A repeat scan" : job.job_type === "recheck" ? "A difference check" : job.job_type === "export" ? "An export" : "A job")
+    : anyJob.label || "Another project";
   const sub = running ? runMessage(job)
-    : elsewhere ? `${job.running ? "A sync" : anyJob.label || "Another project"} is running now. What you start here waits its turn in the queue.`
+    : elsewhere ? `${otherLabel} is running now. What you start here waits its turn in the queue.`
     : job.error && inRun ? job.error
+      : finished && isAi ? `${aiStats?.ok ?? 0} of ${aiStats?.checked ?? 0} sampled kept pairs passed (${aiStats?.flagged ?? 0} flagged for review)`
       : finished && result.export ? `${plural(result.export.kept_after_ranking, "pair")} exported${result.export.tiles_created ? `, cut into ${plural(result.export.tiles_created, "tile")}` : ""}`
         : finished ? "Review the frames, then export them"
           : cancelled ? "Frames aligned before you stopped are kept"
@@ -92,13 +97,20 @@ export default function RunView({ config, job, summary, frames, logs, version, q
           <div className="run-visual">
             <AlignVisual
               mode={running ? "running" : finished ? "done" : "idle"}
-              text={running ? `${percent}%` : finished ? sum.kept.toLocaleString() : String(videos.length)}
-              callouts={running || finished || cancelled ? [
-                { label: "Kept", value: sum.kept },
-                { label: "Quarantined", value: sum.quarantined },
-                { label: "Dropped early", value: sum.dropped },
-                { label: "Could not align", value: sum.align_failed },
-              ] : []}
+              text={running ? `${percent}%` : finished ? (isAi ? `${Math.round(((aiStats?.ok || 0) / Math.max(1, aiStats?.checked || 1)) * 100)}%` : sum.kept.toLocaleString()) : String(videos.length)}
+              callouts={(running || finished || cancelled) ? (
+                (isAi || job.stage === "ai_check") && aiStats ? [
+                  { label: "Checked", value: aiStats.checked },
+                  { label: "Passed", value: aiStats.ok },
+                  { label: "Flagged", value: aiStats.flagged },
+                  { label: "Errors", value: aiStats.errors },
+                ] : [
+                  { label: "Kept", value: sum.kept },
+                  { label: "Quarantined", value: sum.quarantined },
+                  { label: "Dropped early", value: sum.dropped },
+                  { label: "Could not align", value: sum.align_failed },
+                ]
+              ) : []}
             />
           </div>
 
@@ -143,6 +155,34 @@ export default function RunView({ config, job, summary, frames, logs, version, q
       </div>
 
       <QueueCard queue={queue} job={anyJob} notify={notify} />
+
+      {aiLive?.items?.length > 0 && (running && (isAi || job.stage === "ai_check") || (finished && isAi)) && (
+        <section className="card">
+          <div className="card-head">
+            <div>
+              <h2 className="title">Live AI check notes</h2>
+              <span className="dim small num">
+                {aiStats ? `${aiStats.checked}${aiStats.total ? ` of ${aiStats.total}` : ""} checked · ${aiStats.ok} passed · ${aiStats.flagged} flagged` : ""}
+              </span>
+            </div>
+            <button className="btn sm" onClick={() => onGo("review")}>Open Review</button>
+          </div>
+          <div className="ai-feed">
+            {aiLive.items.slice(0, 10).map((it) => (
+              <button key={`${it.pair_name}/${it.filename}`} className="ai-feed-row" onClick={() => onOpenFrame(it.pair_name, it.filename)}>
+                <img src={thumbUrl(config.output_dir, it.pair_name, it.filename, version)} alt="" loading="lazy" />
+                <div className="grow" style={{ minWidth: 0, textAlign: "left" }}>
+                  <div className="row between wrap" style={{ gap: 6 }}>
+                    <span className="small num ellipsis" style={{ fontWeight: 500 }}>{it.filename}</span>
+                    <span className={`tag ${it.flagged ? "warn" : "ok"}`}>{it.verdict} · {Math.round((it.confidence || 0) * 100)}%</span>
+                  </div>
+                  <div className="small dim ellipsis">{it.reason || "No comment."}</div>
+                </div>
+              </button>
+            ))}
+          </div>
+        </section>
+      )}
 
       {finished && (
         <div className={`notice ${result.failed?.length ? "" : "good"} row between wrap`}>
@@ -225,6 +265,33 @@ export default function RunView({ config, job, summary, frames, logs, version, q
                     <span className="wipe-tag" style={{ left: 12 }}>{label}</span>
                   </button>
                 ))}
+              </div>
+            )}
+
+            {s.ai_samples?.length > 0 && (
+              <div className="stack" style={{ gap: 8 }}>
+                <div className="row between wrap">
+                  <span className="small" style={{ fontWeight: 500 }}>
+                    Sample AI check notes {s.ai_model ? <span className="dim">({s.ai_model})</span> : null}
+                  </span>
+                  <span className="dim small num">
+                    {s.ai_checked - s.ai_flagged} of {s.ai_checked} passed · click any note to inspect
+                  </span>
+                </div>
+                <div className="ai-feed">
+                  {s.ai_samples.map((it) => (
+                    <button key={`${it.pair_name}/${it.filename}`} className="ai-feed-row" onClick={() => onOpenFrame(it.pair_name, it.filename)}>
+                      <img src={thumbUrl(config.output_dir, it.pair_name, it.filename, s.finished_at)} alt="" loading="lazy" />
+                      <div className="grow" style={{ minWidth: 0, textAlign: "left" }}>
+                        <div className="row between wrap" style={{ gap: 6 }}>
+                          <span className="small num ellipsis" style={{ fontWeight: 500 }}>{it.filename}</span>
+                          <span className={`tag ${it.flagged ? "warn" : "ok"}`}>{it.verdict} · {Math.round((it.confidence || 0) * 100)}%</span>
+                        </div>
+                        <div className="small dim">{it.reason || "No comment."}</div>
+                      </div>
+                    </button>
+                  ))}
+                </div>
               </div>
             )}
           </section>

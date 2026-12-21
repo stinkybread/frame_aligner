@@ -436,6 +436,10 @@ def _render_summary_md(info: dict) -> str:
         lines.append(f"- **Showcase frame:** `{info['best_frame']}`")
     if info.get("export_dir"):
         lines.append(f"- **Export folder:** `{info['export_dir']}`")
+    if info.get("ai_samples"):
+        lines.extend(["", "## Sample AI Check Notes", ""])
+        for s in info["ai_samples"]:
+            lines.append(f"- `{s.get('filename', '')}` — **{s.get('verdict', 'ok')}** ({round((s.get('confidence') or 0) * 100)}%): {s.get('reason', '')}")
     failed = info.get("failed") or []
     if failed:
         lines.extend(["", "## Skipped / Failed Videos", ""])
@@ -488,21 +492,51 @@ def write_run_summary(
     ai_pass_rate = None
     ai_checked = 0
     ai_flagged = 0
+    ai_model = ""
+    ai_samples: List[dict] = []
+    ai_src = None
     if job_type == "ai_check" and res.get("checked"):
-        ai_checked = int(res.get("checked") or 0)
-        ai_flagged = int(res.get("flagged") or 0)
-        ai_pass_rate = (ai_checked - ai_flagged) / max(1, ai_checked)
+        ai_src = res
+    elif isinstance(res.get("ai_check"), dict) and res["ai_check"].get("checked"):
+        ai_src = res["ai_check"]
     else:
         ai_path = ws.root / "ai_check.json"
         if ai_path.is_file():
             try:
-                ai_data = json.loads(ai_path.read_text(encoding="utf-8"))
-                if ai_data.get("checked"):
-                    ai_checked = int(ai_data["checked"])
-                    ai_flagged = int(ai_data.get("flagged") or 0)
-                    ai_pass_rate = (ai_checked - ai_flagged) / max(1, ai_checked)
+                loaded = json.loads(ai_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict) and loaded.get("checked"):
+                    ai_src = loaded
             except (OSError, ValueError):
                 pass
+    if ai_src:
+        ai_checked = int(ai_src.get("checked") or 0)
+        ai_flagged = int(ai_src.get("flagged") or 0)
+        ai_pass_rate = (ai_checked - ai_flagged) / max(1, ai_checked)
+        ai_model = str(ai_src.get("model") or "")
+        all_items = [it for it in (ai_src.get("items") or []) if isinstance(it, dict)]
+        flagged_items = [it for it in all_items if it.get("flagged")]
+        ok_items = [it for it in all_items if not it.get("flagged") and it.get("reason")]
+        chosen = flagged_items[:4]
+        need = max(0, 6 - len(chosen))
+        if ok_items and need > 0:
+            idxs = np.linspace(0, len(ok_items) - 1, min(need, len(ok_items)), dtype=int)
+            seen = set()
+            for idx in idxs:
+                ii = int(idx)
+                if ii not in seen:
+                    seen.add(ii)
+                    chosen.append(ok_items[ii])
+        ai_samples = [
+            {
+                "pair_name": it.get("pair_name", ""),
+                "filename": it.get("filename", ""),
+                "verdict": it.get("verdict", "ok"),
+                "confidence": it.get("confidence", 0.0),
+                "reason": it.get("reason", ""),
+                "flagged": bool(it.get("flagged")),
+            }
+            for it in chosen
+        ]
 
     # If export recorded a top-ranked frame, prefer it for cover & summary
     if preferred_frame is None and isinstance(exp, dict) and exp.get("top_frame"):
@@ -544,6 +578,8 @@ def write_run_summary(
         "ai_pass_rate": round(ai_pass_rate, 4) if ai_pass_rate is not None else None,
         "ai_checked": ai_checked,
         "ai_flagged": ai_flagged,
+        "ai_model": ai_model,
+        "ai_samples": ai_samples,
         "image_file": f"{stamp}-{job_type}.png",
         "md_file": f"{stamp}-{job_type}.md",
     }
