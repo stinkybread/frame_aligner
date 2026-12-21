@@ -383,10 +383,14 @@ def stream_matched_pairs(
     hr_end: Optional[float] = None,
     cancel_check: Optional[Callable[[], bool]] = None,
     progress_cb: Optional[Callable[[float, SamplingStats], None]] = None,
+    take_first: bool = True,
 ) -> Iterator[Tuple[MatchedFramePair, SamplingStats]]:
     """
     Stream exact matched (LR, HR) BGR pairs in a single forward pass over LR,
     using a sliding RAM window on HR. Never writes raw extracted frames to disk.
+
+    `take_first=False` is for carrying on partway through: the first frame then only sets what
+    the next scene change is measured against, as it would have in an unbroken run.
     """
     ls = lr_start if lr_start is not None else 0.0
     le = lr_end if lr_end is not None else lr_info.duration
@@ -448,7 +452,7 @@ def stream_matched_pairs(
                 else:
                     cur_small = cv2.resize(lr_y, (128, 72), interpolation=cv2.INTER_AREA)
                     if prev_scene_small is None:
-                        selected = True
+                        selected = take_first
                     else:
                         sc_diff = _scene_change_score(prev_scene_small, cur_small)
                         if sc_diff >= cfg.scene_threshold and (ft - last_selected_t) >= cfg.min_scene_gap_sec:

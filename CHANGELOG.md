@@ -5,6 +5,7 @@ The code as it was at each point is in git: run `git log` in this folder.
 
 | When | What changed | Details |
 |---|---|---|
+| 21 Dec 2026 | **A queue for every project, pause, time left, alerts and shutdown.** Line up jobs from several projects, pause and resume, carry on after FrameAligner closed, see when it'll be done, get a chime and a Windows notification, and shut the PC down at the end. | [13 Queue, pause, alerts and shutdown](docs/changes/13-queue-pause-alerts-shutdown.md) |
 | 21 Dec 2026 | **About, and on GitHub.** An About button names the author, and the project is published with screenshots. | [12 About and GitHub](docs/changes/12-about-and-github.md) |
 | 21 Dec 2026 | **Thin black bars are cut, not set aside.** Each frame is trimmed where only one picture has picture, and black backgrounds no longer count as borders. | [11 Leftover black bars](docs/changes/11-leftover-black-bars.md) |
 | 21 Dec 2026 | **Themes, delete project, and better music.** Four themes, music that plays by default, clearer Stop buttons, and a fix for a blank page on some Windows PCs. | [10 Themes, music and deleting](docs/changes/10-themes-music-delete.md) |

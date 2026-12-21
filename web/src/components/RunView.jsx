@@ -1,8 +1,9 @@
 import React, { useEffect, useRef, useState } from "react";
-import { ChevronDown, FolderOpen, Play, Square } from "lucide-react";
+import { ChevronDown, FolderOpen, Pause, Play, Square } from "lucide-react";
 import { alignedPreviewUrl, openFolder, plural } from "../api";
 import { runMessage, runStatus, totals } from "../status";
 import AlignVisual from "./AlignVisual";
+import { QueueCard, TimeLeft } from "./QueueParts";
 
 function Elapsed({ job }) {
   const [now, setNow] = useState(Date.now());
@@ -12,18 +13,20 @@ function Elapsed({ job }) {
     return () => clearInterval(id);
   }, [job.running]);
   if (!job.started_at) return null;
-  const s = Math.max(0, Math.round((job.finished_at || now / 1000) - job.started_at));
+  const end = job.finished_at || now / 1000;
+  const paused = (job.paused_total || 0) + (job.paused && job.paused_at ? end - job.paused_at : 0);
+  const s = Math.max(0, Math.round(end - job.started_at - paused));
   const text = s < 60 ? `${s}s` : s < 3600 ? `${Math.floor(s / 60)}m ${s % 60}s` : `${Math.floor(s / 3600)}h ${Math.floor((s % 3600) / 60)}m`;
   return <span className="num">{job.running ? `${text} so far` : `Took ${text}`}</span>;
 }
 
-export default function RunView({ config, job, summary, frames, logs, version, onRunPipeline, onAlignOnly, onCancel, onGo, onOpenFrame, notify }) {
+export default function RunView({ config, job, summary, frames, logs, version, queue, anyJob, onRunPipeline, onAlignOnly, onCancel, onPause, onResume, onGo, onOpenFrame, notify }) {
   const log = useRef(null);
   useEffect(() => {
     if (log.current) log.current.scrollTop = log.current.scrollHeight;
   }, [logs.length]);
 
-  const queue = config.pairs.filter((p) => p.enabled);
+  const videos = config.pairs.filter((p) => p.enabled);
   // Sync and export jobs have their own pages; this one is about aligning
   const inRun = ["pipeline", "align"].includes(job.job_type);
   const running = job.running && inRun;
@@ -31,7 +34,7 @@ export default function RunView({ config, job, summary, frames, logs, version, o
   const cancelled = !job.running && inRun && job.message === "Cancelled";
   const finished = Boolean(result) && !cancelled;
   const sum = totals(inRun ? job : {});
-  const now = queue.find((p) => runStatus(p, job, inRun).now);
+  const now = videos.find((p) => runStatus(p, job, inRun).now);
   const hasOld = Object.values(summary).some((s) => s.kept + s.quarantined > 0);
 
   const title = running
@@ -39,13 +42,15 @@ export default function RunView({ config, job, summary, frames, logs, version, o
     : job.error && inRun ? "The run stopped"
       : cancelled ? "Run cancelled"
         : finished ? (result.export ? "Dataset ready" : "Alignment finished")
-          : queue.length ? "Ready to run" : "No videos ticked";
+          : videos.length ? "Ready to run" : "No videos ticked";
+  const elsewhere = anyJob.running && !running; // another project, or a sync here: what you start waits its turn
   const sub = running ? runMessage(job)
+    : elsewhere ? `${job.running ? "A sync" : anyJob.label || "Another project"} is running now. What you start here waits its turn in the queue.`
     : job.error && inRun ? job.error
       : finished && result.export ? `${plural(result.export.kept_after_ranking, "pair")} exported${result.export.tiles_created ? `, cut into ${plural(result.export.tiles_created, "tile")}` : ""}`
         : finished ? "Review the frames, then export them"
           : cancelled ? "Frames aligned before you stopped are kept"
-            : queue.length ? `${plural(queue.length, "video")}. Full pipeline syncs, aligns and exports. Align only stops before export.` : "Tick some on the Videos page";
+            : videos.length ? `${plural(videos.length, "video")}. Full pipeline syncs, aligns and exports. Align only stops before export.` : "Tick some on the Videos page";
 
   const percent = Math.round((job.progress || 0) * 100);
 
@@ -57,13 +62,21 @@ export default function RunView({ config, job, summary, frames, logs, version, o
             <div className="grow" style={{ minWidth: 240 }}>
               <h1 className="title">{title}</h1>
               <p className="num" style={{ marginTop: 4, overflowWrap: "anywhere" }}>{sub}</p>
+              {running && <p className="num small" style={{ marginTop: 4 }}><TimeLeft queue={queue} job={job} /></p>}
             </div>
             {running ? (
-              <button className="btn stop" onClick={onCancel}><Square size={14} fill="currentColor" /> Stop this run</button>
+              <div className="row wrap">
+                {job.pause_requested ? (
+                  <button className="btn on-color" onClick={onResume}><Play size={14} fill="currentColor" /> Resume</button>
+                ) : (
+                  <button className="btn on-color" onClick={onPause} title="Holds the run at its next step. Memory stays in use; Stop frees it."><Pause size={14} fill="currentColor" /> Pause</button>
+                )}
+                <button className="btn stop" onClick={onCancel}><Square size={14} fill="currentColor" /> Stop this run</button>
+              </div>
             ) : (
               <div className="row wrap">
-                <button className="btn on-color" disabled={job.busy || !queue.length} onClick={onAlignOnly}>Align only</button>
-                <button className="btn primary" disabled={job.busy || !queue.length} onClick={onRunPipeline}><Play size={15} fill="currentColor" /> Run full pipeline</button>
+                <button className="btn on-color" disabled={!videos.length} onClick={onAlignOnly}>{elsewhere ? "Queue align only" : "Align only"}</button>
+                <button className="btn primary" disabled={!videos.length} onClick={onRunPipeline}><Play size={15} fill="currentColor" /> {elsewhere ? "Add to queue" : "Run full pipeline"}</button>
               </div>
             )}
           </div>
@@ -71,7 +84,7 @@ export default function RunView({ config, job, summary, frames, logs, version, o
           <div className="run-visual">
             <AlignVisual
               mode={running ? "running" : finished ? "done" : "idle"}
-              text={running ? `${percent}%` : finished ? sum.kept.toLocaleString() : String(queue.length)}
+              text={running ? `${percent}%` : finished ? sum.kept.toLocaleString() : String(videos.length)}
               callouts={running || finished || cancelled ? [
                 { label: "Kept", value: sum.kept },
                 { label: "Quarantined", value: sum.quarantined },
@@ -83,12 +96,12 @@ export default function RunView({ config, job, summary, frames, logs, version, o
 
           <div className="row between" style={{ marginBottom: 8 }}>
             <span className="num">
-              {inRun && (running || finished) ? `${queue.filter((p) => runStatus(p, job, inRun).done).length} of ${plural(queue.length, "video")} done` : ""}
+              {inRun && (running || finished) ? `${videos.filter((p) => runStatus(p, job, inRun).done).length} of ${plural(videos.length, "video")} done` : ""}
             </span>
             {inRun && <Elapsed job={job} />}
           </div>
           <div className="ruler" aria-hidden="true">
-            {queue.map((p) => {
+            {videos.map((p) => {
               const st = runStatus(p, job, inRun);
               return <span key={p.id} className={st.now ? "now" : st.done ? "done" : st.error ? "failed" : ""} />;
             })}
@@ -96,9 +109,9 @@ export default function RunView({ config, job, summary, frames, logs, version, o
         </section>
 
         <section className="card" style={{ display: "flex", flexDirection: "column" }}>
-          <h2 className="title" style={{ marginBottom: 8 }}>In the queue</h2>
+          <h2 className="title" style={{ marginBottom: 8 }}>Videos in this run</h2>
           <div className="list" style={{ overflowY: "auto", flex: "1 1 0", minHeight: 220 }}>
-            {queue.map((p) => {
+            {videos.map((p) => {
               const st = runStatus(p, job, inRun);
               const c = inRun ? job.pairs?.[p.id]?.counts : null;
               return (
@@ -113,13 +126,15 @@ export default function RunView({ config, job, summary, frames, logs, version, o
                 </div>
               );
             })}
-            {!queue.length && <p className="dim">None ticked.</p>}
+            {!videos.length && <p className="dim">None ticked.</p>}
           </div>
           {!running && !finished && hasOld && (
             <div className="notice soft small" style={{ marginTop: 12 }}>Running again aligns every frame from scratch, including any you quarantined by hand. The current ones move to a dated folder in the project.</div>
           )}
         </section>
       </div>
+
+      <QueueCard queue={queue} job={anyJob} notify={notify} />
 
       {finished && (
         <div className={`notice ${result.failed?.length ? "" : "good"} row between wrap`}>

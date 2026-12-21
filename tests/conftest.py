@@ -72,6 +72,11 @@ def private_registry(tmp_path, monkeypatch):
     monkeypatch.setattr(workspace, "_REGISTRY_FILE", tmp_path / "registry.json")
     monkeypatch.setattr(workspace, "DEFAULT_PROJECTS_ROOT", tmp_path / "projects")
     monkeypatch.delenv("FRAMEALIGNER_HOST", raising=False)
+    # Nor the real queue
+    from server import jobqueue
+    from server.api import queue
+    monkeypatch.setattr(jobqueue, "QUEUE_FILE", tmp_path / "queue.json")
+    queue.load()
 
 
 @pytest.fixture(scope="session")

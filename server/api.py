@@ -12,6 +12,7 @@ import mimetypes
 import os
 import subprocess
 import sys
+import threading
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -55,6 +56,7 @@ from framealigner.workspace import (
 )
 
 from .access import LocalOnly
+from .jobqueue import JobQueue
 from .runner import JobRunner
 
 
@@ -74,6 +76,9 @@ for _ext, _mime in (
 @asynccontextmanager
 async def _lifespan(_app):
     runner.attach_loop(asyncio.get_running_loop())
+    if not getattr(queue, "_ticking", False):
+        queue._ticking = True
+        threading.Thread(target=queue.tick_forever, daemon=True, name="queue-tick").start()
     yield
 
 
@@ -361,6 +366,7 @@ def api_delete_project(req: DeleteProjectRequest):
                 detail=f"Not everything could be deleted: {exc.filename or exc}. Close any program that has it open, then delete the project again.",
             )
     forget_project(req.path)
+    queue.forget_project(req.path)
     return {"ok": True, "folder_gone": folder_gone}
 
 
@@ -426,7 +432,7 @@ def _sync_targets(ws, targets, cfg, emit, is_cancelled, reuse_cached=False):
                 continue
 
         emit({"type": "log", "message": f"{tag} Analyzing sync for {pair.name}..."})
-        emit({"type": "pair_state", "pair_id": pair.id, "state": "syncing"})
+        emit({"type": "pair_state", "pair_id": pair.id, "pair_name": pair.name, "state": "syncing"})
         pair_emit = _scaled_emit(emit, i / n, (i + 1) / n, prefix=f"Sync {i+1}/{n} - {pair.name}: ")
         pair_emit({"type": "progress", "pair_id": pair.id, "stage": "sync", "message": "Probing", "progress": 0.0})
         try:
@@ -448,10 +454,19 @@ def _sync_targets(ws, targets, cfg, emit, is_cancelled, reuse_cached=False):
     return synced, failed, False
 
 
-def _align_targets(ws, targets, cfg, emit, is_cancelled):
+def _already_done(ws, pair) -> dict:
+    """The summary of a video a resumed job had finished before FrameAligner closed."""
+    return {"pair_id": pair.id, "pair_name": pair.name, "counts": {}, "sampling": {}, "elapsed_sec": 0,
+            "stopped": False, "records": count_records(ws.load_records(pair.name))}
+
+
+def _align_targets(ws, targets, cfg, emit, is_cancelled, done=(), resume_id=None):
     """
     Align every target in order. A video that fails is logged and skipped so it
     never stops the rest of the batch. Returns (summaries, failed, stopped).
+
+    When a job carries on after FrameAligner closed, videos in `done` are counted but not aligned
+    again, and `resume_id` carries on from its last saved frame.
     """
     summaries, failed = [], []
     n = len(targets)
@@ -459,8 +474,12 @@ def _align_targets(ws, targets, cfg, emit, is_cancelled):
         if is_cancelled():
             return summaries, failed, True
         tag = f"[{i+1}/{n}]"
+        if pair.id in done:
+            summaries.append(_already_done(ws, pair))
+            emit({"type": "pair_state", "pair_id": pair.id, "state": "done", "counts": summaries[-1]["records"]})
+            continue
         emit({"type": "log", "message": f"{tag} Running alignment pipeline on {pair.name}..."})
-        emit({"type": "pair_state", "pair_id": pair.id, "state": "aligning"})
+        emit({"type": "pair_state", "pair_id": pair.id, "pair_name": pair.name, "state": "aligning"})
         video_emit = _scaled_emit(emit, i / n, (i + 1) / n, prefix=f"Align {i+1}/{n} - ")
         cached = ws.load_sync(pair, cfg)
         if cached and cached["solution"].get("ok"):
@@ -474,7 +493,7 @@ def _align_targets(ws, targets, cfg, emit, is_cancelled):
 
         video_emit({"type": "progress", "pair_id": pair.id, "stage": "process", "message": pair.name, "progress": 0.0})
         try:
-            summary = run_align_for_pair(ws, pair, cfg, cancel_check=is_cancelled, emit=pair_emit)
+            summary = run_align_for_pair(ws, pair, cfg, cancel_check=is_cancelled, emit=pair_emit, resume=pair.id == resume_id)
         except JobCancelled:
             return summaries, failed, True
         except Exception as exc:
@@ -498,7 +517,7 @@ def _failure_text(failed) -> str:
 
 
 def _start_job(job_type: str, cfg: PipelineConfig, task: Callable, **info) -> dict:
-    if not runner.start(job_type, task, cfg.output_dir):
+    if not runner.start(job_type, task, cfg.output_dir, label=cfg.project_name):
         raise HTTPException(status_code=409, detail="Another job is already running")
     return {"started": True, "job_type": job_type, **info}
 
@@ -548,27 +567,17 @@ def start_sync_job(req: ProjectActionRequest):
     return _start_job("sync", cfg, _task, count=len(targets))
 
 
-@app.post("/api/jobs/run")
-def start_pipeline_job(req: ProjectActionRequest):
-    cfg = req.config
-    ws, targets = _prepare(cfg, req.pair_ids)
-
+def _align_task(ws, cfg, targets, done=(), resume_id=None):
     def _task(emit, is_cancelled):
-        summaries, failed, stopped = _align_targets(ws, targets, cfg, emit, is_cancelled)
+        summaries, failed, stopped = _align_targets(ws, targets, cfg, emit, is_cancelled, done, resume_id)
         if failed and not summaries and not stopped:
             raise RuntimeError("No video could be aligned. " + _failure_text(failed))
         return {"output_dir": cfg.output_dir, "pairs": summaries, "failed": failed, "stopped": stopped}
+    return _task
 
-    return _start_job("align", cfg, _task, count=len(targets))
 
-
-@app.post("/api/jobs/pipeline")
-def start_full_pipeline_job(req: ProjectActionRequest):
+def _pipeline_task(ws, cfg, targets, export_root: Path, done=(), resume_id=None):
     """One-click run: sync -> align & QC -> curated export, using the project's settings."""
-    cfg = req.config
-    ws, targets = _prepare(cfg, req.pair_ids)
-    export_root = _export_root(ws, cfg.export_dir)
-
     # Share of the overall progress bar given to each step
     sync_end, align_end = 0.15, 0.90
 
@@ -589,7 +598,7 @@ def start_full_pipeline_job(req: ProjectActionRequest):
         # 2. Align + QC + color variants
         emit({"type": "log", "message": f"Step 2/3: aligning {len(synced)} video(s)"})
         summaries, failed, stopped = _align_targets(
-            ws, synced, cfg, _scaled_emit(emit, sync_end, align_end, "Step 2/3 - "), is_cancelled,
+            ws, synced, cfg, _scaled_emit(emit, sync_end, align_end, "Step 2/3 - "), is_cancelled, done, resume_id,
         )
         result["pairs"] = summaries
         result["failed"].extend(failed)
@@ -612,22 +621,89 @@ def start_full_pipeline_job(req: ProjectActionRequest):
             result["stopped"] = True
         return result
 
-    return _start_job("pipeline", cfg, _task, count=len(targets))
+    return _task
+
+
+def _export_task(ws, cfg, ready, export_root: Path):
+    def _task(emit, is_cancelled):
+        return _export(ws, cfg, ready, export_root, emit, is_cancelled)
+    return _task
+
+
+def _ready_to_export(ws, targets) -> list:
+    return [p for p in targets if ws.kept_records(p.name)]
+
+
+def _build_item(item: dict):
+    """What the queue runs for one of its jobs. Settings are read now, when it starts."""
+    ws, cfg = _open(item["project_dir"])
+    ids = item.get("pair_ids")
+    targets = [p for p in cfg.pairs if p.enabled and (ids is None or p.id in ids)]
+    if not targets:
+        raise ValueError("No videos are ticked in this project any more.")
+    resume = bool(item.get("resume"))
+    done = set(item.get("done_pairs") or []) if resume else set()
+    resume_id = item.get("current_pair") if resume else None
+    kind = item["kind"]
+    if kind == "pipeline":
+        return "pipeline", cfg.project_name, _pipeline_task(ws, cfg, targets, _export_root(ws, item.get("export_dir") or cfg.export_dir), done, resume_id)
+    if kind == "align":
+        return "align", cfg.project_name, _align_task(ws, cfg, targets, done, resume_id)
+    ready = _ready_to_export(ws, targets)
+    if not ready:
+        raise ValueError("Nothing is aligned in this project yet, so there's nothing to export.")
+    return "export", cfg.project_name, _export_task(ws, cfg, ready, _export_root(ws, item.get("export_dir") or cfg.export_dir))
+
+
+def _measure_item(item: dict) -> Optional[float]:
+    """Minutes of LR video a job covers, for time left."""
+    ws, cfg = _open(item["project_dir"])
+    ids = item.get("pair_ids")
+    total = 0.0
+    for p in cfg.pairs:
+        if not p.enabled or (ids is not None and p.id not in ids):
+            continue
+        try:
+            dur = probe_video(p.lr_path, check_interlacing=False).duration
+        except Exception:
+            continue
+        end = min(dur, p.lr_end) if p.lr_end is not None else dur
+        total += max(0.0, end - (p.lr_start or 0.0))
+    return total / 60.0 or None
+
+
+queue = JobQueue(runner, _build_item, _measure_item)
+
+
+def _enqueue(kind: str, cfg: PipelineConfig, pair_ids, export_dir: str = "") -> dict:
+    """Save the settings, check the job can run, and put it in the queue. It starts now if nothing else runs."""
+    ws, targets = _prepare(cfg, pair_ids)
+    if kind in ("pipeline", "export"):
+        _export_root(ws, export_dir or cfg.export_dir)  # a bad folder is reported now, not hours later
+    if kind == "export" and not _ready_to_export(ws, targets):
+        raise HTTPException(status_code=400, detail="No aligned pairs ready to export")
+    item, started = queue.add(str(ws.root), cfg.project_name, kind, pair_ids, export_dir, len(targets))
+    waiting = [i["id"] for i in queue.items if i["state"] == "waiting"]
+    return {
+        "queued": True, "started": started, "item_id": item["id"], "job_type": kind, "count": len(targets),
+        "position": waiting.index(item["id"]) + 1 if item["id"] in waiting else 0,
+    }
+
+
+@app.post("/api/jobs/run")
+def start_pipeline_job(req: ProjectActionRequest):
+    return _enqueue("align", req.config, req.pair_ids)
+
+
+@app.post("/api/jobs/pipeline")
+def start_full_pipeline_job(req: ProjectActionRequest):
+    """One-click run: sync -> align & QC -> curated export, using the project's settings."""
+    return _enqueue("pipeline", req.config, req.pair_ids)
 
 
 @app.post("/api/jobs/export")
 def start_export_job(req: ExportRequest):
-    cfg = req.config
-    ws, targets = _prepare(cfg)
-    export_root = _export_root(ws, req.export_dir)
-    ready = [p for p in targets if ws.kept_records(p.name)]
-    if not ready:
-        raise HTTPException(status_code=400, detail="No aligned pairs ready to export")
-
-    def _task(emit, is_cancelled):
-        return _export(ws, cfg, ready, export_root, emit, is_cancelled)
-
-    return _start_job("export", cfg, _task)
+    return _enqueue("export", req.config, None, req.export_dir)
 
 
 @app.post("/api/jobs/recheck")
@@ -658,6 +734,95 @@ def start_recheck_job(req: ProjectActionRequest):
 @app.post("/api/jobs/cancel")
 def cancel_job():
     return {"cancelled": runner.cancel()}
+
+
+@app.post("/api/jobs/pause")
+def pause_job():
+    return {"paused": runner.pause()}
+
+
+@app.post("/api/jobs/resume")
+def resume_job():
+    return {"resumed": runner.resume()}
+
+
+# ============================================================================
+# THE QUEUE
+# ============================================================================
+
+class QueueItemRequest(BaseModel):
+    id: str
+    to: int = 0
+
+
+class SwitchRequest(BaseModel):
+    on: bool
+
+
+@app.get("/api/queue")
+def get_queue():
+    return queue.snapshot()
+
+
+@app.post("/api/queue/remove")
+def queue_remove(req: QueueItemRequest):
+    if not queue.remove(req.id):
+        raise HTTPException(status_code=409, detail="That job is running or already gone. Stop it first to take it out.")
+    return queue.snapshot()
+
+
+@app.post("/api/queue/move")
+def queue_move(req: QueueItemRequest):
+    queue.move(req.id, req.to)
+    return queue.snapshot()
+
+
+@app.post("/api/queue/start")
+def queue_start():
+    queue.start()
+    return queue.snapshot()
+
+
+@app.post("/api/queue/clear-finished")
+def queue_clear_finished():
+    queue.clear_finished()
+    return queue.snapshot()
+
+
+@app.post("/api/queue/carry-on")
+def queue_carry_on():
+    """Jobs cut short when FrameAligner closed carry on from their last saved frame."""
+    queue.resume_interrupted()
+    return queue.snapshot()
+
+
+@app.post("/api/queue/drop-interrupted")
+def queue_drop_interrupted():
+    queue.drop_interrupted()
+    return queue.snapshot()
+
+
+@app.post("/api/queue/alerts")
+def queue_alerts(req: SwitchRequest):
+    queue.set_alerts(req.on)
+    return queue.snapshot()
+
+
+@app.post("/api/queue/test-alert")
+def queue_test_alert():
+    queue.alert("This is how a finished run looks", "You'll get one of these when a job or the whole queue is done.", force=True)
+    return {"ok": True}
+
+
+@app.post("/api/queue/shutdown")
+def queue_shutdown(req: SwitchRequest):
+    queue.arm_shutdown(req.on)
+    return queue.snapshot()
+
+
+@app.post("/api/shutdown/cancel")
+def cancel_pending_shutdown():
+    return {"cancelled": queue.cancel_shutdown()}
 
 
 # ============================================================================

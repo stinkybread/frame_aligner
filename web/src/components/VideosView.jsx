@@ -175,13 +175,13 @@ export default function VideosView({
           <div className="orb-wrap">
             <button
               className="orb"
-              disabled={!job.running && (job.busy || !enabled.length)}
+              disabled={!job.running && !enabled.length}
               onClick={job.running ? () => onGo("run") : onRunPipeline}
-              aria-label={job.running ? "Watch progress" : "Run full pipeline"}
+              aria-label={job.running ? "Watch progress" : job.busy ? "Add to queue" : "Run full pipeline"}
             >
               <i /><i /><span><Play size={34} strokeWidth={1.6} fill="currentColor" style={{ marginLeft: 5 }} /></span>
             </button>
-            <b aria-hidden="true">{job.running ? "Watch progress" : "Run full pipeline"}</b>
+            <b aria-hidden="true">{job.running ? "Watch progress" : job.busy ? "Add to queue" : "Run full pipeline"}</b>
           </div>
         </section>
 

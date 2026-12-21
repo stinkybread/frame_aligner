@@ -22,6 +22,8 @@ It finds where the two videos match in time, lines up every frame to a fraction 
 
 **4. Export.** The best frames are ranked, cut into tiles, and written with a validation set and a manifest.
 
+**One queue for everything.** Line up jobs from several projects and walk away. Pause and resume, see when it'll all be done, get a chime and a Windows notification at the end, and have the PC shut down when the queue is finished. If FrameAligner closes partway through, it carries on from the last saved frame.
+
 ![Export page](docs/images/export.jpg)
 
 Four themes are built in: Rose, Sky, Dusk and Pitch black.

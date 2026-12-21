@@ -8,3 +8,5 @@
 - Never delete a user's frames. Old runs move to `pairs/<video>/previous`. The one exception is Delete project with its box ticked.
 - Every colour is a variable in `web/src/themes.css`, set for all four themes. The comparison stage stays neutral grey in each.
 - A failed video is shown and skipped; it never stops the batch.
+- Full pipeline, align and export jobs go through the queue (`server/jobqueue.py`); jobs call `is_cancelled()` often, which is also where Pause waits.
+- What's planned next is in `docs/plan-1.2.md`.

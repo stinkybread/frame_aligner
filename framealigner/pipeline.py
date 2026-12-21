@@ -6,6 +6,7 @@ and renders the previews shown on the Sync and Review pages.
 from __future__ import annotations
 
 import json
+import re
 import threading
 import time
 from collections import OrderedDict
@@ -129,12 +130,16 @@ def run_align_for_pair(
     cfg: PipelineConfig,
     cancel_check: Optional[Callable[[], bool]] = None,
     emit: Optional[Callable[[dict], None]] = None,
+    resume: bool = False,
 ) -> dict:
     """
     Sync if needed, then sample LR, find each HR frame, align, check and save.
 
     What an earlier run left is moved to previous/<date time> first, and put back
     if this run doesn't manage to produce a single frame.
+
+    With `resume`, a run that was cut short (FrameAligner closed, the PC restarted) carries on
+    just after the last frame it saved, and keeps the frames it already has.
     """
     _validate_pair_paths(pair)
     t0 = time.time()
@@ -151,9 +156,28 @@ def run_align_for_pair(
     counts = {"matched": 0, "aligned": 0, "align_failed": 0, "kept": 0, "quarantined": 0}
     last_stats: dict = {}
 
+    # Where to begin on LR, and how far along that already is
+    begin = pair.lr_start or 0.0
+    finish = pair.lr_end if pair.lr_end is not None else lr_info.duration
+    lr_from, done_share, index_offset = pair.lr_start, 0.0, 0
+    earlier = ws.load_records(pair.name) if resume else []
+    if earlier:
+        last = max(float(r.get("t_lr") or 0.0) for r in earlier)
+        lr_from = max(begin, last + max(0.05, cfg.sampling.min_scene_gap_sec))
+        done_share = min(1.0, max(0.0, (lr_from - begin) / max(1e-6, finish - begin)))
+        index_offset = max((_frame_number(r.get("filename", "")) for r in earlier), default=0)
+        for r in earlier:
+            counts["matched"] += 1
+            counts["aligned"] += r.get("status") != "align_failed"
+            if r.get("status") in counts:
+                counts[r["status"]] += 1
+        if emit:
+            emit({"type": "log", "message": f"{pair.name}: carrying on from {lr_from:.1f}s, after the {len(earlier)} frames already done"})
+
     def _samp_progress(frac: float, st):
         nonlocal last_stats
         last_stats = st.to_dict()
+        frac = done_share + (1 - done_share) * frac
         if emit:
             emit({
                 "type": "progress",
@@ -165,20 +189,20 @@ def run_align_for_pair(
                 "sampling": last_stats,
             })
 
-    archived = ws.archive_frames(pair.name)
+    archived = None if earlier else ws.archive_frames(pair.name)
     if archived and emit:
         emit({"type": "log", "message": f"{pair.name}: moved the earlier frames to {archived}"})
     try:
         for matched, _ in stream_matched_pairs(
             lr_info, hr_info, lr_tf, hr_tf, sol.time_map, cfg.sampling,
-            lr_start=pair.lr_start, lr_end=pair.lr_end,
+            lr_start=lr_from, lr_end=pair.lr_end, take_first=not earlier,
             hr_start=pair.hr_start, hr_end=pair.hr_end,
             cancel_check=cancel_check,
             progress_cb=_samp_progress,
         ):
             if cancel_check and cancel_check():
                 break
-            rec = _process_frame(ws, pair, cfg, matched, distortion)
+            rec = _process_frame(ws, pair, cfg, matched, distortion, index_offset)
             # Saved frame by frame: a crash loses nothing, and frames set aside meanwhile stay set aside
             ws.update_records(pair.name, lambda recs: recs.append(rec))
             counts["matched"] += 1
@@ -208,9 +232,15 @@ def run_align_for_pair(
     }
 
 
-def _process_frame(ws: ProjectWorkspace, pair: VideoPairSpec, cfg: PipelineConfig, matched, distortion: Optional[Distortion] = None) -> dict:
+def _frame_number(filename: str) -> int:
+    m = re.search(r"_(\d+)\.png$", filename)
+    return int(m.group(1)) if m else 0
+
+
+def _process_frame(ws: ProjectWorkspace, pair: VideoPairSpec, cfg: PipelineConfig, matched,
+                   distortion: Optional[Distortion] = None, index_offset: int = 0) -> dict:
     """Align one matched pair, check it, save the images and return its record."""
-    fname = f"{pair.name}_{matched.index:05d}.png"
+    fname = f"{pair.name}_{matched.index + index_offset:05d}.png"
     al = align_pair(matched.lr_bgr, matched.hr_bgr, cfg.align, distortion)
     rec = {
         "filename": fname,

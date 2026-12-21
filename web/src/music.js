@@ -264,3 +264,14 @@ export function playLounge(volume) {
     },
   };
 }
+
+/** The two-note ding on its own, for alerts. Silent until the page has been clicked once since it opened. */
+export function chime(volume = 0.5) {
+  try {
+    const ctx = new AudioContext();
+    const master = new GainNode(ctx, { gain: volume * volume * 1.6 });
+    master.connect(ctx.destination);
+    makeBand(ctx, master).ding(ctx.currentTime + 0.05);
+    setTimeout(() => ctx.close(), 4000);
+  } catch {}
+}

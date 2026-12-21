@@ -3,6 +3,9 @@ import { ChevronDown, SlidersHorizontal } from "lucide-react";
 import { apiJson, leftOver, plural, samePath } from "./api";
 import { matchPreset } from "./settings";
 import { useMusic } from "./useMusic";
+import { chime } from "./music";
+import { queueApi } from "./queue";
+import { QueueBanners } from "./components/QueueParts";
 import DeleteProject from "./components/DeleteProject";
 import ThemePicker from "./components/ThemePicker";
 import About from "./components/About";
@@ -53,6 +56,8 @@ export default function App() {
   const [toast, setToast] = useState(null);
   const [deleting, setDeleting] = useState(null); // the project being asked about
   const [listVersion, setListVersion] = useState(0);
+  const [queue, setQueue] = useState(null);
+  const [titleNote, setTitleNote] = useState(""); // "Done" or "Failed" in the tab until you look
 
   const page = useRef(null);
   const skipSave = useRef(true);
@@ -202,6 +207,20 @@ export default function App() {
           break;
         case "pair_state":
           setRawJob((prev) => mergePair(prev, msg.pair_id, pick(msg, ["state", "error", "counts"])));
+          if (msg.pair_name && ["syncing", "aligning"].includes(msg.state)) setRawJob((prev) => ({ ...prev, pair_name: msg.pair_name }));
+          break;
+        case "pausing":
+        case "paused":
+        case "resumed":
+          setRawJob((prev) => ({ ...prev, ...pick(msg.state, ["paused_at", "paused_total"]), paused: Boolean(msg.state.paused), pause_requested: Boolean(msg.state.pause_requested) }));
+          break;
+        case "queue":
+          setQueue({ ...msg.queue, received: Date.now() / 1000 });
+          break;
+        case "alert":
+          chime();
+          setTitleNote(msg.tone === "error" ? "Failed" : "Done");
+          setToast({ text: `${msg.title}. ${msg.body}`, error: msg.tone === "error", key: Date.now() });
           break;
         case "pair_item":
           setRawJob((prev) => mergePair(prev, msg.pair_id, pick(msg, ["counts"])));
@@ -227,7 +246,10 @@ export default function App() {
     };
     const connect = () => {
       ws = new WebSocket(`${window.location.protocol === "https:" ? "wss" : "ws"}://${window.location.host}/ws`);
-      ws.onopen = () => setOnline(true);
+      ws.onopen = () => {
+        setOnline(true);
+        apiJson("/api/queue").then((d) => setQueue({ ...d, received: Date.now() / 1000 })).catch(() => {});
+      };
       ws.onmessage = (ev) => handle(JSON.parse(ev.data));
       ws.onclose = () => {
         if (!alive) return;
@@ -244,7 +266,8 @@ export default function App() {
 
   const start = async (url, body, then) => {
     try {
-      await apiJson(url, { method: "POST", body: JSON.stringify({ config, ...body }) });
+      const r = await apiJson(url, { method: "POST", body: JSON.stringify({ config, ...body }) });
+      if (r.queued && !r.started) notify(r.position === 1 ? "Added to the queue. It runs next." : `Added to the queue, number ${r.position} in line.`);
       if (then) go(then);
     } catch (e) {
       notify(e.message, { error: true });
@@ -259,8 +282,28 @@ export default function App() {
     start(url, { pair_ids: null }, "run");
   };
   const cancel = () => apiJson("/api/jobs/cancel", { method: "POST" })
-    .then(() => notify("Stopping after the current step."))
+    .then(() => notify(queue?.items.some((i) => i.state === "waiting") ? "Stopping after the current step. The rest of the queue waits until you start it." : "Stopping after the current step."))
     .catch((e) => notify(e.message, { error: true }));
+  const pause = () => queueApi.pause().catch((e) => notify(e.message, { error: true }));
+  const resume = () => queueApi.resume().catch((e) => notify(e.message, { error: true }));
+
+  // The tab says how far along it is, so you can tell from another window
+  useEffect(() => {
+    const what = rawJob.pair_name || rawJob.label;
+    document.title = rawJob.running
+      ? `${rawJob.paused ? "Paused" : `${Math.round((rawJob.progress || 0) * 100)}%`}${what ? ` · ${what}` : ""} · FrameAligner`
+      : titleNote ? `${titleNote} · FrameAligner` : "FrameAligner";
+  }, [rawJob.running, rawJob.paused, Math.round((rawJob.progress || 0) * 100), rawJob.pair_name, rawJob.label, titleNote]);
+  useEffect(() => {
+    if (!titleNote) return;
+    const seen = () => document.visibilityState === "visible" && document.hasFocus() && setTitleNote("");
+    const id = setTimeout(seen, 4000); // long enough to notice if you were already looking
+    window.addEventListener("focus", seen);
+    return () => {
+      clearTimeout(id);
+      window.removeEventListener("focus", seen);
+    };
+  }, [titleNote]);
 
   const pairsFound = (found, unmatched) => {
     // Keep trims and ticks for videos that were already here
@@ -344,6 +387,7 @@ export default function App() {
       </header>
 
       <main className="page" ref={page}>
+        <QueueBanners queue={queue} notify={notify} />
         {!online && (
           <div className="page-in" style={{ marginBottom: 16 }}>
             <div className="notice">FrameAligner isn't answering. Check that its window is still open; this page reconnects by itself.</div>
@@ -351,7 +395,7 @@ export default function App() {
         )}
         {!home && rawJob.running && !mine && (
           <div className="page-in" style={{ marginBottom: 16 }}>
-            <div className="notice soft">Another project is running. You can look around, but starting anything here has to wait until it finishes.</div>
+            <div className="notice soft">{rawJob.label || "Another project"} is running. A run or export you start here joins the queue; syncing waits until it finishes.</div>
           </div>
         )}
         {booting ? null : home ? (
@@ -380,6 +424,10 @@ export default function App() {
             onRunPipeline={() => run("/api/jobs/pipeline")}
             onAlignOnly={() => run("/api/jobs/run")}
             onCancel={cancel}
+            onPause={pause}
+            onResume={resume}
+            queue={queue}
+            anyJob={rawJob}
             onOpenFrame={(pairName, filename) => { setTarget({ pairName, filename }); go("review"); }}
           />
         ) : view === "review" ? (

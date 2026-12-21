@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import { playLounge } from "./music";
 
 const KEY = "framealigner.music.2"; // a new name, because the first version started switched off
@@ -12,15 +12,22 @@ const remembered = () => {
   }
 };
 
-/** Elevator music while anything is being worked on, whichever page you are on, with a ding when it finishes. */
+/**
+ * Elevator music while anything is being worked on, whichever page you are on.
+ * It keeps playing through the moment one queued job hands over to the next. The ding at the end
+ * is the alert's (see App), so it also sounds when the music is off.
+ */
 export function useMusic(job) {
   const [on, setOn] = useState(remembered);
-  const latest = useRef(job);
-  latest.current = job;
-  const wasRunning = useRef(false);
-
+  const [playing, setPlaying] = useState(false);
   const running = job.running;
-  const playing = on && running;
+
+  useEffect(() => {
+    if (on && running) return setPlaying(true);
+    if (!on) return setPlaying(false);
+    const id = setTimeout(() => setPlaying(false), 2000); // the next job in the queue starts within this
+    return () => clearTimeout(id);
+  }, [on, running]);
 
   useEffect(() => {
     try {
@@ -31,15 +38,8 @@ export function useMusic(job) {
   useEffect(() => {
     if (!playing) return;
     const p = playLounge(VOLUME);
-    return () => {
-      // Only a job that got to the end earns the ding, not a stop or the off switch
-      const { running: still, message, error } = latest.current;
-      p.stop(wasRunning.current && !still && !error && message !== "Cancelled");
-    };
+    return () => p.stop(false);
   }, [playing]);
-  useEffect(() => {
-    wasRunning.current = running;
-  }, [running]);
 
   return { on, toggle: () => setOn(!on) };
 }
