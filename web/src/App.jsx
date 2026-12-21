@@ -407,7 +407,7 @@ export default function App() {
           </>
         )}
         <div className={`tools ${home ? "end" : ""}`}>
-          <label className="btn music" title="Plays while something runs">
+          <label className="btn music" title={music.trackName ? `Now playing: ${music.trackName} (toggle off & on for another track)` : "Plays soothing lounge music while something runs"}>
             Music <input type="checkbox" role="switch" className="switch" checked={music.on} onChange={music.toggle} />
           </label>
           <button className="btn" onClick={() => setRemoteOpen(true)} title="Watch from your phone, Discord and Telegram"><Smartphone size={16} /> Phone &amp; alerts</button>

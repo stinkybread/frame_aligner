@@ -13,13 +13,14 @@ const remembered = () => {
 };
 
 /**
- * Elevator music while anything is being worked on, whichever page you are on.
- * It keeps playing through the moment one queued job hands over to the next. The ding at the end
- * is the alert's (see App), so it also sounds when the music is off.
+ * Elevator & ambient lounge music while anything is being worked on, whichever page you are on.
+ * Picks a random track per run and keeps playing through handovers between queued jobs.
+ * The ding at the end is the alert's (see App), so it also sounds when the music is off.
  */
 export function useMusic(job) {
   const [on, setOn] = useState(remembered);
   const [playing, setPlaying] = useState(false);
+  const [trackName, setTrackName] = useState("");
   const running = job.running;
 
   useEffect(() => {
@@ -30,16 +31,20 @@ export function useMusic(job) {
   }, [on, running]);
 
   useEffect(() => {
+    if (!playing) {
+      setTrackName("");
+      return;
+    }
+    const p = playLounge(VOLUME);
+    setTrackName(p.track?.name || "");
+    return () => p.stop(false);
+  }, [playing]);
+
+  useEffect(() => {
     try {
       localStorage.setItem(KEY, JSON.stringify({ on }));
     } catch {}
   }, [on]);
 
-  useEffect(() => {
-    if (!playing) return;
-    const p = playLounge(VOLUME);
-    return () => p.stop(false);
-  }, [playing]);
-
-  return { on, toggle: () => setOn(!on) };
+  return { on, trackName, toggle: () => setOn((v) => !v) };
 }
