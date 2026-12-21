@@ -435,6 +435,65 @@ def _flow_quality_metrics(flow: np.ndarray) -> Tuple[float, float]:
 # MAIN SUB-PIXEL ALIGNMENT ENTRY POINT
 # ============================================================================
 
+EDGE_BAND = 1       # LR lines tested at a time, from each edge inwards
+EDGE_DETAIL = 2.0   # less than this and a strip is flat: no lines, no texture
+EDGE_AGREE = 0.1    # detail in both pictures that lines up worse than this is not the same picture (grain and noise still line up a little better)
+MAX_TRIM = 0.06     # a mismatch running deeper than this is not an edge problem; the checks decide
+
+
+def unmatched_edges(lr: np.ndarray, hr: np.ndarray, min_w: int = 0, min_h: int = 0) -> Tuple[int, int, int, int]:
+    """
+    How far in from each edge the two pictures stop showing the same thing, in LR pixels: (top, bottom, left, right).
+
+    Alignment crops to where both pictures have pixels, but pixels can still be a black bar, a smear
+    or noise that only one of them has. This compares detail strip by strip from each edge inwards
+    and stops at the first strip that matches. A strip is a mismatch when:
+      - one picture has detail there and the other is flat and darker than its own blacks (a bar), or
+      - both have detail that doesn't line up (garbage at the edge of a tape).
+    Flat in both (a black sky) counts as a match, whatever the brightness, because discs and tapes
+    set their blacks differently. Never cuts below min_w x min_h.
+    """
+    h, w = lr.shape[:2]
+    # Raw pixels say whether a line is a bar; smoothed ones compare detail, so grain and noise don't count
+    ra = cv2.cvtColor(lr, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    rb = cv2.cvtColor(cv2.resize(hr, (w, h), interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2GRAY).astype(np.float32)
+    a, b = cv2.GaussianBlur(ra, (0, 0), 1.5), cv2.GaussianBlur(rb, (0, 0), 1.5)
+    da, db = a - cv2.GaussianBlur(a, (0, 0), 3.0), b - cv2.GaussianBlur(b, (0, 0), 3.0)
+    inner = np.s_[h // 8: h - h // 8, w // 8: w - w // 8]
+    black_a, black_b = float(np.percentile(ra[inner], 1)), float(np.percentile(rb[inner], 1))
+
+    def bar(raw: np.ndarray, black: float, cut) -> bool:
+        """Flat and darker than this picture's own blacks."""
+        return float(raw[cut].std()) < EDGE_DETAIL and float(raw[cut].mean()) < black - 2.0
+
+    def mismatch(cut) -> bool:
+        x, y = da[cut], db[cut]
+        tx, ty = float(x.std()), float(y.std())
+        bar_a, bar_b = bar(ra, black_a, cut), bar(rb, black_b, cut)
+        if bar_a != bar_b:  # a bar in one picture only, with something else in the other
+            return float((rb if bar_a else ra)[cut].mean()) > (black_b if bar_a else black_a) + 2.0 or max(tx, ty) >= EDGE_DETAIL
+        if bar_a or max(tx, ty) < EDGE_DETAIL:  # black in both, or flat in both with grain smoothed away
+            return False
+        agree = float((x * y).mean() / (tx * ty + 1e-6))
+        return min(tx, ty) >= 2 * EDGE_DETAIL and agree < EDGE_AGREE
+
+    def side(n_lines: int, cut_at, limit: int) -> int:
+        k = 0
+        while k < limit and mismatch(cut_at(k, min(n_lines, k + EDGE_BAND))):
+            k += EDGE_BAND
+        if k == 0 or k >= limit:
+            return 0
+        return k + 1  # and the half-covered line beside it
+
+    lim_y, lim_x = max(0, min(int(h * MAX_TRIM), (h - min_h) // 2)), max(0, min(int(w * MAX_TRIM), (w - min_w) // 2))
+    return (
+        side(h, lambda p, q: np.s_[p:q, :], lim_y),
+        side(h, lambda p, q: np.s_[h - q:h - p, :], lim_y),
+        side(w, lambda p, q: np.s_[:, p:q], lim_x),
+        side(w, lambda p, q: np.s_[:, w - q:w - p], lim_x),
+    )
+
+
 def fit_whole_frame(src_img: np.ndarray, dst_img: np.ndarray) -> Optional[np.ndarray]:
     """2x3 matrix that places src on dst by shift and size alone, or None."""
     return _estimate_global_transform(src_img, dst_img, model="scale_shift")[0]
@@ -678,6 +737,15 @@ def align_pair(
         final_lr, final_hr = dst_cropped, src_warped
     else:
         final_lr, final_hr = src_warped, dst_cropped
+
+    # Edges where the two pictures don't show the same thing (a leftover bar, smear or noise): cut from both
+    hh, ww = min(final_lr.shape[0], final_hr.shape[0] // scale), min(final_lr.shape[1], final_hr.shape[1] // scale)
+    t, b, l, r = unmatched_edges(final_lr[:hh, :ww], final_hr[:hh * scale, :ww * scale], cfg.min_lr_width, cfg.min_lr_height)
+    if t or b or l or r:
+        final_lr = final_lr[t:hh - b, l:ww - r]
+        final_hr = final_hr[t * scale:(hh - b) * scale, l * scale:(ww - r) * scale]
+        rect = Rect(rect.left + l, rect.top + t, rect.left + ww - r, rect.top + hh - b)
+        method_parts.append("trim")
 
     # Enforce exact integer dimensions: HR == scale * LR, even LR
     lr_h = final_lr.shape[0] - (final_lr.shape[0] % 2)

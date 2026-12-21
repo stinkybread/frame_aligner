@@ -5,6 +5,7 @@ The code as it was at each point is in git: run `git log` in this folder.
 
 | When | What changed | Details |
 |---|---|---|
+| 21 Dec 2026 | **Thin black bars are cut, not set aside.** Each frame is trimmed where only one picture has picture, and black backgrounds no longer count as borders. | [11 Leftover black bars](docs/changes/11-leftover-black-bars.md) |
 | 21 Dec 2026 | **Themes, delete project, and better music.** Four themes, music that plays by default, clearer Stop buttons, and a fix for a blank page on some Windows PCs. | [10 Themes, music and deleting](docs/changes/10-themes-music-delete.md) |
 | 21 Dec 2026 | **Stretched captures line up.** A stretch that is the same in every LR frame is measured and followed, frames that still don't line up are set aside, and far fewer good frames are. | [09 Stretched captures](docs/changes/09-stretched-captures.md) |
 | 20 Dec 2026 | **A package for other PCs.** One zip that sets itself up on the first start, with GPU alignment as a choice. | [08 Package](docs/changes/08-package.md) |

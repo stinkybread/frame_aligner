@@ -93,18 +93,20 @@ def check_alignment_artifacts(
         flags.append(f"scale_mismatch({lw}x{lh} vs {hw}x{hh}, expected {scale}x)")
 
     gray = cv2.cvtColor(hr_img, cv2.COLOR_BGR2GRAY)
+    lr_gray = cv2.cvtColor(cv2.resize(lr_img, (hw, hh), interpolation=cv2.INTER_NEAREST), cv2.COLOR_BGR2GRAY)
 
     # 1. Black border intrusion: detect solid pure-black border strips (warp/letterbox
     #    failure), NOT dark night scenes (which have dark shadows but not solid <=3 strips)
     edge_sz = max(4, min(hh, hw) // 40)
     dark_thr = min(cfg.black_border_threshold, 4)
-    for name, strip_arr in (
-        ("top", gray[:edge_sz, :]),
-        ("bottom", gray[-edge_sz:, :]),
-        ("left", gray[:, :edge_sz]),
-        ("right", gray[:, -edge_sz:]),
+    for name, cut in (
+        ("top", np.s_[:edge_sz, :]),
+        ("bottom", np.s_[-edge_sz:, :]),
+        ("left", np.s_[:, :edge_sz]),
+        ("right", np.s_[:, -edge_sz:]),
     ):
-        if float(np.mean(strip_arr <= dark_thr)) >= 0.92:
+        # Black in both pictures is a black background, which is part of the scene
+        if float(np.mean(gray[cut] <= dark_thr)) >= 0.92 and float(np.mean(lr_gray[cut] <= dark_thr + 4)) < 0.5:
             # Verify interior actually has visible picture (not an intentional black fade)
             if float(np.percentile(gray, 90)) > 30.0:
                 flags.append(f"black_border_{name}")
